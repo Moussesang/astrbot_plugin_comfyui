@@ -7,16 +7,10 @@ import time
 from pathlib import Path
 
 import aiohttp
-import requests
 
 from astrbot.api import logger
 
 
-DEFAULT_CONNECT_TIMEOUT = 10
-DEFAULT_READ_TIMEOUT = 180
-DEFAULT_REQUEST_TIMEOUT = (DEFAULT_CONNECT_TIMEOUT, DEFAULT_READ_TIMEOUT)
-DEFAULT_RETRY_TOTAL = 3
-DEFAULT_RETRY_BACKOFF = 1.0
 LORA_MANIFEST_SUFFIX = ".lora.json"
 LORA_CONTEXT_CACHE_SECONDS = 60
 LORA_FILE_EXTENSIONS = {
@@ -30,7 +24,6 @@ LORA_FILE_EXTENSIONS = {
     ".sft",
 }
 LORA_CLEAR_DEFAULTS_TOKEN = "!clear_defaults"
-_HTTP_SESSION = None
 
 
 def _normalize_server_address(server_address):
@@ -42,62 +35,6 @@ def _normalize_server_address(server_address):
     return server_address.rstrip("/")
 
 
-def _coerce_timeout(value):
-    if value is None or value == "":
-        return DEFAULT_REQUEST_TIMEOUT
-    if isinstance(value, (int, float)):
-        value = max(float(value), 0.1)
-        return (min(value, DEFAULT_CONNECT_TIMEOUT), value)
-    if isinstance(value, (list, tuple)) and len(value) == 2:
-        connect_timeout = max(float(value[0]), 0.1)
-        read_timeout = max(float(value[1]), 0.1)
-        return (connect_timeout, read_timeout)
-    return DEFAULT_REQUEST_TIMEOUT
-
-
-def _build_http_session():
-    global _HTTP_SESSION
-    if _HTTP_SESSION is not None:
-        return _HTTP_SESSION
-    session = requests.Session()
-    try:
-        from requests.adapters import HTTPAdapter
-        try:
-            from urllib3.util.retry import Retry
-        except Exception:
-            from requests.packages.urllib3.util.retry import Retry
-        retry = Retry(
-            total=DEFAULT_RETRY_TOTAL,
-            connect=DEFAULT_RETRY_TOTAL,
-            read=DEFAULT_RETRY_TOTAL,
-            status=DEFAULT_RETRY_TOTAL,
-            backoff_factor=DEFAULT_RETRY_BACKOFF,
-            status_forcelist=(408, 409, 425, 429, 500, 502, 503, 504),
-            allowed_methods=frozenset(["GET", "POST"]),
-            raise_on_status=False,
-            respect_retry_after_header=True,
-        )
-        adapter = HTTPAdapter(max_retries=retry, pool_connections=10, pool_maxsize=10)
-        session.mount("http://", adapter)
-        session.mount("https://", adapter)
-    except Exception:
-        pass
-    _HTTP_SESSION = session
-    return session
-
-
-def _http_request(method, url, **kwargs):
-    session = _build_http_session()
-    timeout = _coerce_timeout(kwargs.pop("timeout", None))
-    return session.request(method=method, url=url, timeout=timeout, **kwargs)
-
-
-def _http_get(url, **kwargs):
-    return _http_request("GET", url, **kwargs)
-
-
-def _http_post(url, **kwargs):
-    return _http_request("POST", url, **kwargs)
 
 
 class ComfyUI:

@@ -31,6 +31,7 @@ desktop.ini
 # 插件运行时生成的缓存/数据
 html_render_cache/
 *.png
+!logo.png
 *.gif
 *.jpg
 *.jpeg
