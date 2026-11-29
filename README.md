@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 让 LLM 当你的分镜导演**
 
-`v2.9.0` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v2.9.3` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -385,6 +385,11 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 ## 十、更新日志
 
 
+
+### v2.9.3
+
+- **插件品牌化**：WebUI 显示名改为 `ComfyUI_Remix`，新增插件 `logo.png`（`.gitignore` 加 `!logo.png` 例外）。插件注册名保持 `astrbot_plugin_comfyui` 不变。
+- **按插件市场审查建议清理**：移除 `comfyui_api.py` 中未被调用的 `requests` 同步封装（`_http_get` / `_http_post` / `_http_request` / `_build_http_session`）及其配套的超时/重试常量；HTTP 请求统一走插件自带的异步客户端。移除误提交的 `data/cmd_config.json`（后台配置归 AstrBot 管理，不随插件分发）。
 
 ### v2.9.2
 
