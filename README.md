@@ -12,6 +12,7 @@
 
 ## 目录
 
+- [致谢与说明](#致谢与说明)
 - [一、设计取舍](#一设计取舍)
 - [二、功能一览](#二功能一览)
 - [三、快速开始](#三快速开始)
@@ -22,6 +23,13 @@
 - [八、常见问题](#八常见问题)
 - [九、数据目录与升级](#九数据目录与升级)
 - [十、更新日志](#十更新日志)
+
+---
+
+## 致谢与说明
+
+本插件在设计思路上借鉴了 [lumingya/astrbot_plugin_comfyui_pro](https://github.com/lumingya/astrbot_plugin_comfyui_pro) 的开源实现，在此表示感谢。
+本项目为独立开发与维护，本仓库的作者与贡献者仅 [Moussesang](https://github.com/Moussesang) 一人。
 
 ---
 
