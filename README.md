@@ -167,7 +167,7 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 机器人：(分析需求 → 生成英文 tags → 调用 ComfyUI → 发图)
 ```
 
-![LLM 绘图演示](https://raw.githubusercontent.com/lumingya/astrbot_plugin_comfyui_pro/main/assets/llm.png)
+
 
 ### 5.2 指令出图
 
@@ -177,7 +177,7 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 
 以**合并转发**方式发送图片。
 
-![指令演示](https://raw.githubusercontent.com/lumingya/astrbot_plugin_comfyui_pro/main/assets/draw.png)
+
 
 ```
 /画图no 1girl, white hair, raining street, cinematic lighting
@@ -185,7 +185,7 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 
 **直接发送**，不打包转发，看起来更干净。
 
-![直发演示](https://raw.githubusercontent.com/lumingya/astrbot_plugin_comfyui_pro/main/assets/drawno.png)
+
 
 ### 5.3 出图是怎么被触发的
 
