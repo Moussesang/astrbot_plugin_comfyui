@@ -284,19 +284,35 @@
     state.current = null;
   }
 
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.setSelectionRange(0, ta.value.length);
+    var ok = false;
+    try { ok = document.execCommand("copy"); } catch (e) { ok = false; }
+    document.body.removeChild(ta);
+    return ok;
+  }
+
   function copyPrompt() {
     var text = state.current && state.current.prompt;
     if (!text) { toast("该图片没有记录提示词"); return; }
+    var done = function () { toast("已复制"); };
+    var fail = function () { toast("复制失败，请长按手动复制"); };
     if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(function () { toast("已复制"); });
+      navigator.clipboard.writeText(text).then(done).catch(function () {
+        // iframe 失焦 / 非 https 等场景 Clipboard API 被拒时走兜底
+        try { window.focus(); } catch (e) {}
+        if (window.top && window.top !== window) { try { window.top.focus(); } catch (e) {} }
+        fallbackCopy(text) ? done() : fail();
+      });
     } else {
-      var ta = document.createElement("textarea");
-      ta.value = text;
-      document.body.appendChild(ta);
-      ta.select();
-      document.execCommand("copy");
-      ta.remove();
-      toast("已复制");
+      fallbackCopy(text) ? done() : fail();
     }
   }
 
