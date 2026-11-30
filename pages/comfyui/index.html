@@ -4,7 +4,18 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ComfyUI 画图</title>
-  <link rel="stylesheet" href="./style.css?v=20261126-lightbox" />
+  <link rel="stylesheet" href="./style.css?v=20261201-darksize" />
+  <style>
+    .size-editor { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; }
+    .size-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #6b7280); }
+    .size-field select, .size-field input {
+      background: var(--card, #fff); color: var(--text, #1f2937);
+      border: 1px solid var(--border, #ccc); border-radius: 8px;
+      padding: 6px 8px; font-size: 13px; min-width: 90px;
+    }
+    .size-note { margin-top: 10px; }
+    :root[data-theme="dark"] { color-scheme: dark; }
+  </style>
 </head>
 <body>
   <div id="app">
@@ -33,6 +44,36 @@
         <span class="hint">点击切换当前工作流</span>
       </div>
       <div id="workflowList" class="workflow-list"><div class="empty">加载中…</div></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>出图尺寸</h2>
+        <span id="sizeMeta" class="hint">读取中…</span>
+      </div>
+      <div class="size-editor">
+        <label class="size-field">比例
+          <select id="sizeRatio">
+            <option value="">自定义</option>
+            <option value="1024x1024">1:1 · 1024×1024</option>
+            <option value="832x1248">2:3 · 832×1248</option>
+            <option value="1248x832">3:2 · 1248×832</option>
+            <option value="864x1152">3:4 · 864×1152</option>
+            <option value="1152x864">4:3 · 1152×864</option>
+            <option value="720x1280">9:16 · 720×1280</option>
+            <option value="1280x720">16:9 · 1280×720</option>
+            <option value="2688x1152">21:9 · 2688×1152</option>
+          </select>
+        </label>
+        <label class="size-field">宽
+          <input id="sizeW" type="number" min="64" max="4096" step="8" />
+        </label>
+        <label class="size-field">高
+          <input id="sizeH" type="number" min="64" max="4096" step="8" />
+        </label>
+        <button id="saveSize" class="btn btn-primary" disabled>保存尺寸</button>
+      </div>
+      <div class="size-note hint">保存会修改当前工作流文件（自动备份到 workflow_backups），并同步节点的画幅比例（aspect_ratio）与倍数要求（如 16 的倍数），下次出图即生效。</div>
     </section>
 
     <section class="card">
@@ -73,6 +114,6 @@
 
   <div id="toast" class="toast" hidden></div>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./app.js?v=20261126-lightbox"></script>
+  <script src="./app.js?v=20261201-size2"></script>
 </body>
 </html>

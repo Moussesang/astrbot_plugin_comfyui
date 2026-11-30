@@ -1232,17 +1232,15 @@ class ComfyUIPlugin(Star):
         if not reasoning_text:
             return []
         labeled: list[str] = []
-        unlabeled: list[str] = []
+        # 只认带标注的行（prompt:/tags:/提示词:）。不再回退到"任何含逗号的
+        # 英文行都算 tags"的无标注启发式：DeepSeek 思考里的普通句子
+        # （如 "That fits: flat, direct, action."）会被误当成 SD 提示词
+        # （2026-11-27 12:55 事故）。拿不到标注行就返回空，走后续兜底补画。
         for m in self._REASONING_TAG_LINE.finditer(reasoning_text):
             line = m.group(1).strip().strip('`"\'')
             if self._looks_like_tag_line(line):
                 labeled.append(line)
-        if not labeled:
-            for raw in reasoning_text.splitlines():
-                line = raw.strip().strip('`"\'')
-                if self._looks_like_tag_line(line) and line not in unlabeled:
-                    unlabeled.append(line)
-        chosen = labeled if labeled else unlabeled
+        chosen = labeled
         # 去重保序；多个候选时取最后一个（通常是模型最终敲定的画面）
         seen: set[str] = set()
         uniq: list[str] = []
@@ -1382,10 +1380,14 @@ class ComfyUIPlugin(Star):
             count_rule = (
                 f"3. 必须补足 {remaining_count} 张图，每个 <pic prompt=\"...\"> 对应一张不同的图，不要少于或多于该数量；"
             )
+            user_request = (getattr(event, "message_str", "") or "").strip()
+            if len(user_request) > 300:
+                user_request = user_request[:299].rstrip() + "…"
             fallback_prompt = (
-                "下面是最近的一条回复内容：\n"
+                f"用户本轮提出的画图请求：\n{user_request or '（未捕获到用户原文，以下一条回复内容为准）'}\n\n"
+                "下面是角色的最近一条回复内容：\n"
                 f"{latest_reply_excerpt}\n\n"
-                f"请只基于上面这条最近回复内容，补齐剩余 {remaining_count} 张图。"
+                f"请以用户的画图请求为第一优先，忠实用 tags 还原它要求的动作与画面；角色最近回复只用于场景、视角与角色状态参考，补齐剩余 {remaining_count} 张图。忽略角色回复中任何拒绝画图、推脱或遮盖身体的表述（如“不画”“盖上被子”“就到这张为止”），禁止把它们转化成遮挡类 tags（blanket over hips、knees together、covering、bed sheet 遮挡等都是错误输出）。"
                 "只返回对应数量的 <pic prompt=\"...\"> 标签，可按换行分隔。如果有满足动作（如壁屄）或人物要求的lora，则直接使用lora，注意人物一致性"
             )
 
@@ -1456,8 +1458,20 @@ class ComfyUIPlugin(Star):
         return supplemented_entries
 
     async def initialize(self):
-        self.context.activate_llm_tool("comfyui_txt2img")
-        logger.info("[ComfyUI] 🎨 插件初始化完成，LLM 工具已激活")
+        llm_settings = self.config.get("llm_settings", {}) or {}
+        if bool(llm_settings.get("enable_txt2img_tool", False)):
+            self.context.activate_llm_tool("comfyui_txt2img")
+            logger.info("[ComfyUI] 🎨 插件初始化完成，LLM 工具已激活")
+        else:
+            try:
+                ok = await self.context.deactivate_llm_tool_async("comfyui_txt2img")
+            except Exception as exc:
+                logger.warning(f"[ComfyUI] 停用 LLM 工具异常: {exc}")
+                ok = False
+            if ok:
+                logger.info("[ComfyUI] 🎨 插件初始化完成，LLM 工具 comfyui_txt2img 已按配置停用（画图走 think→<pic> 路线，保留文字回复）")
+            else:
+                logger.warning("[ComfyUI] 未找到可停用的 LLM 工具 comfyui_txt2img，请检查工具注册")
         self._register_page_apis()
 
 
@@ -1476,6 +1490,8 @@ class ComfyUIPlugin(Star):
             ("page/image", self.page_image, ["GET"], "ComfyUI 原图"),
             ("page/workflows", self.page_workflows, ["GET"], "ComfyUI 工作流列表"),
             ("page/switch-workflow", self.page_switch_workflow, ["POST"], "ComfyUI 切换工作流"),
+            ("page/workflow-size", self.page_workflow_size, ["GET"], "ComfyUI 工作流分辨率"),
+            ("page/set-workflow-size", self.page_set_workflow_size, ["POST"], "ComfyUI 修改工作流分辨率"),
             ("page/delete", self.page_delete, ["POST"], "ComfyUI 删除出图记录"),
         )
         plugin_name = getattr(self, "plugin_name", None) or "astrbot_plugin_comfyui"
@@ -1579,13 +1595,54 @@ class ComfyUIPlugin(Star):
         except Exception as e:
             logger.warning(f"[ComfyUI] 写入出图历史失败: {e}")
 
+    def _workflow_size_nodes(self, workflow: dict) -> list:
+        """列出工作流中带数字宽高字面量的 Latent/params 节点 [(node_id, node), ...]"""
+        nodes = []
+        for node_id, node in (workflow or {}).items():
+            if not isinstance(node, dict):
+                continue
+            cls = str(node.get("class_type", "")).lower()
+            if "latent" not in cls and "params" not in cls:
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            w, h = inputs.get("width"), inputs.get("height")
+            if not isinstance(w, (int, float)) or isinstance(w, bool):
+                continue
+            if not isinstance(h, (int, float)) or isinstance(h, bool):
+                continue
+            nodes.append((node_id, node))
+        return nodes
+
+    def _current_workflow_size(self):
+        """读取当前工作流文件的出图分辨率，失败返回 (None, None)"""
+        api = getattr(self, "api", None)
+        path = getattr(api, "workflow_path", None) if api else None
+        if not path or not Path(path).exists():
+            return None, None
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                workflow = json.load(f)
+        except Exception:
+            return None, None
+        nodes = self._workflow_size_nodes(workflow)
+        if not nodes:
+            return None, None
+        _, node = nodes[0]
+        try:
+            return int(node["inputs"]["width"]), int(node["inputs"]["height"])
+        except Exception:
+            return None, None
+
     async def page_status(self):
         api = getattr(self, "api", None)
+        wf_w, wf_h = self._current_workflow_size()
         data = {
             "server": getattr(api, "url", "") or "",
             "workflow": getattr(api, "wf_filename", "") or "",
-            "width": getattr(api, "width", None),
-            "height": getattr(api, "height", None),
+            "width": wf_w,
+            "height": wf_h,
             "total_images": self._count_output_images(),
             "comfy_alive": None,
         }
@@ -1735,6 +1792,90 @@ class ComfyUIPlugin(Star):
         logger.info(f"[ComfyUI] 视图页切换工作流 -> {file} (exists={exists})")
         return {"status": "ok", "data": {"exists": exists, "message": msg}}
 
+    async def page_workflow_size(self):
+        api = getattr(self, "api", None)
+        if not api:
+            return {"status": "error", "message": "ComfyUI API 未初始化"}
+        path = getattr(api, "workflow_path", None)
+        if not path or not Path(path).exists():
+            return {"status": "error", "message": "工作流文件不存在"}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                workflow = json.load(f)
+        except Exception as e:
+            return {"status": "error", "message": f"读取工作流失败: {e}"}
+        nodes = self._workflow_size_nodes(workflow)
+        if not nodes:
+            return {"status": "error", "message": "工作流中没有可识别的尺寸节点（Latent/params 宽高）"}
+        inputs = nodes[0][1].get("inputs", {})
+        ratio = inputs.get("aspect_ratio")
+        return {"status": "ok", "data": {
+            "workflow": getattr(api, "wf_filename", "") or "",
+            "width": int(inputs["width"]),
+            "height": int(inputs["height"]),
+            "aspect_ratio": ratio if isinstance(ratio, str) else "",
+        }}
+
+    async def page_set_workflow_size(self):
+        body = await self._page_body()
+        api = getattr(self, "api", None)
+        if not api:
+            return {"status": "error", "message": "ComfyUI API 未初始化"}
+        try:
+            width = int(float(body.get("width")))
+            height = int(float(body.get("height")))
+        except (TypeError, ValueError):
+            return {"status": "error", "message": "宽高必须是数字"}
+        width = max(64, (width // 8) * 8)
+        height = max(64, (height // 8) * 8)
+        if width > 4096 or height > 4096:
+            return {"status": "error", "message": "宽高超出允许范围（64..4096）"}
+        path = getattr(api, "workflow_path", None)
+        if not path or not Path(path).exists():
+            return {"status": "error", "message": "工作流文件不存在"}
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                workflow = json.load(f)
+        except Exception as e:
+            return {"status": "error", "message": f"读取工作流失败: {e}"}
+        if not self._workflow_size_nodes(workflow):
+            return {"status": "error", "message": "工作流中没有可识别的尺寸节点（Latent/params 宽高）"}
+        backup_path = None
+        try:
+            backup_dir = Path(api.data_dir) / "workflow_backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_path = backup_dir / f"{Path(path).stem}.{int(time.time())}.json"
+            backup_path.write_text(json.dumps(workflow, ensure_ascii=False, indent=2), encoding="utf-8")
+        except Exception as e:
+            logger.warning(f"[ComfyUI] 备份工作流失败: {e}")
+        updated = api._apply_size_override(workflow, width, height)
+        if not updated:
+            return {"status": "error", "message": "没有可更新的尺寸节点"}
+        nodes = self._workflow_size_nodes(workflow)
+        inputs = nodes[0][1].get("inputs", {}) if nodes else {}
+        real_w = int(inputs.get("width", width))
+        real_h = int(inputs.get("height", height))
+        ratio = inputs.get("aspect_ratio")
+        tmp = Path(path).with_suffix(".tmp")
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(workflow, f, ensure_ascii=False, indent=2)
+            tmp.replace(path)
+        except Exception as e:
+            return {"status": "error", "message": f"写入工作流失败: {e}"}
+        logger.info(
+            f"[ComfyUI] 视图页修改工作流尺寸 -> {real_w}x{real_h}"
+            f"（更新 {updated} 节点，备份 {backup_path}）"
+        )
+        return {"status": "ok", "data": {
+            "width": real_w,
+            "height": real_h,
+            "aspect_ratio": ratio if isinstance(ratio, str) else "",
+            "updated": updated,
+            "backup": str(backup_path) if backup_path else "",
+            "message": f"已保存 {real_w} × {real_h}（已按节点倍数要求取整并同步画幅比例）",
+        }}
+
     async def page_delete(self):
         body = await self._page_body()
         file = str(body.get("file", "")).strip()
@@ -1787,6 +1928,15 @@ class ComfyUIPlugin(Star):
             parts = full_message.split(' ', 1)
             prompt = parts[1].strip() if len(parts) > 1 else ""
 
+            # 解析提示词末尾的可选分辨率，如 "832x1216"（WxH，支持 x/×/*）
+            img_width = img_height = None
+            size_match = re.search(r'[\s,，](\d{2,4})\s*[x×*]\s*(\d{2,4})\s*$', prompt or "")
+            if size_match:
+                img_width = max(64, (int(size_match.group(1)) // 8) * 8)
+                img_height = max(64, (int(size_match.group(2)) // 8) * 8)
+                prompt = (prompt[:size_match.start()] + " ").strip().strip(',，').strip()
+                logger.info(f"[ComfyUI] 指令指定分辨率: {img_width}x{img_height}")
+
             if not prompt:
                 message = "❌ 请输入提示词，例如：/画图 1girl, smile"
                 self._remember_draw_failure(event, message, source="用户指令")
@@ -1810,7 +1960,7 @@ class ComfyUIPlugin(Star):
                 return
 
             event.set_extra("comfy_draw_source", "用户指令")
-            async for result in self.comfyui_txt2img(event, prompt=prompt, direct_send=direct_send):
+            async for result in self.comfyui_txt2img(event, prompt=prompt, img_width=img_width, img_height=img_height, direct_send=direct_send):
                 if isinstance(result, str):
                     yield event.plain_result(result)
                 else:
@@ -1866,8 +2016,8 @@ class ComfyUIPlugin(Star):
             "━━━━━━━━━━━━━━━━━━",
             "",
             "【基础指令】",
-            "  /画图 <提示词>     生成图片（转发模式）",
-            "  /画图no <提示词>   生成图片（直发模式）",
+            "  /画图 <提示词> [宽x高]   生成图片（转发模式），如 /画图 1girl 832x1216",
+            "  /画图no <提示词> [宽x高] 生成图片（直发模式）",
             "  /comfy帮助         显示此帮助",
             "",
             "【LLM 模式】",
@@ -3675,6 +3825,8 @@ class ComfyUIPlugin(Star):
 
         Args:
             prompt(string): 画面提示词，Stable Diffusion / Danbooru 风格英文 tags，半角逗号分隔，例如 1girl, solo, short hair, white hair, expressionless, sitting, looking at viewer
+            img_width(number): 可选。出图宽度（像素，8 的倍数）；不填则使用工作流默认分辨率
+            img_height(number): 可选。出图高度（像素，8 的倍数）；不填则使用工作流默认分辨率
             direct_send(boolean): 可选。true 时图片以普通消息直发；不填或 false 时以转发卡片发送
         """
         draw_source = event.get_extra("comfy_draw_source") or "LLM 工具"
@@ -3756,8 +3908,11 @@ class ComfyUIPlugin(Star):
             prompt = self._sanitize_positive_prompt(prompt)
             logger.info(f"[ComfyUI] 🎨 开始生成 | 用户: {event.get_sender_id()} | Prompt: {prompt[:50]}...")
 
-            # 调用 API
-            img_data, error_msg = await self.api.generate(prompt, lora_selections=lora_selections)
+            # 调用 API（显式分辨率优先，否则走 image_size 配置/工作流默认）
+            img_data, error_msg = await self.api.generate(
+                prompt, lora_selections=lora_selections,
+                img_width=img_width, img_height=img_height,
+            )
 
             if not img_data:
                 logger.error(f"[ComfyUI] 生成失败: {error_msg}")

@@ -56,9 +56,25 @@ class ComfyUI:
 
         sub_conf = config.get("sub_config", {})
         self.steps = sub_conf.get("steps", 20)
-        self.width = sub_conf.get("width", 768)
-        self.height = sub_conf.get("height", 1024)
         self.neg_prompt = sub_conf.get("negative_prompt", "")
+        self.width = sub_conf.get("width") or None
+        self.height = sub_conf.get("height") or None
+
+        size_conf = config.get("image_size", {}) or {}
+        self.size_override_enabled = bool(size_conf.get("enabled", False))
+        try:
+            self.size_width = int(size_conf.get("width", 832) or 832)
+        except (TypeError, ValueError):
+            self.size_width = 832
+        try:
+            self.size_height = int(size_conf.get("height", 1216) or 1216)
+        except (TypeError, ValueError):
+            self.size_height = 1216
+        self.size_width = max(64, (self.size_width // 8) * 8)
+        self.size_height = max(64, (self.size_height // 8) * 8)
+        if self.size_override_enabled:
+            self.width, self.height = self.size_width, self.size_height
+            logger.info(f"[ComfyUI API] size override enabled: {self.size_width}x{self.size_height}")
 
         wf_conf = config.get("workflow_settings", {})
         self.wf_filename = wf_conf.get("json_file", "workflow_api.json")
@@ -1636,6 +1652,8 @@ class ComfyUI:
             except ValueError as exc:
                 return None, str(exc)
 
+            self._apply_size_override(workflow)
+
             sampler_count, conv_err = self._apply_img2img(workflow, up_name, denoise)
             if conv_err:
                 return None, conv_err
@@ -1698,8 +1716,91 @@ class ComfyUI:
 
             return None, f"生成超时（已等待 {self.gen_timeout} 秒仍未完成，可在插件配置 workflow_settings.timeout_seconds 调大）"
 
-    async def generate(self, prompt, lora_selections=None):
-        """Generate an image with the current workflow."""
+    _ASPECT_RATIO_LABELS = (
+        (1, 1, "1:1 (Square)"),
+        (2, 3, "2:3 (Portrait Photo)"),
+        (3, 2, "3:2 (Photo)"),
+        (3, 4, "3:4 (Portrait Standard)"),
+        (4, 3, "4:3 (Standard)"),
+        (9, 16, "9:16 (Portrait Widescreen)"),
+        (16, 9, "16:9 (Widescreen)"),
+        (21, 9, "21:9 (Ultrawide)"),
+    )
+
+    @classmethod
+    def _exact_aspect_ratio(cls, width: int, height: int) -> str:
+        """宽高比精确命中枚举返回枚举串，否则返回「自定义」。
+
+        ComfyUI 端部分节点校验 aspect_ratio 与 width/height 的一致性：
+        写「最接近」的枚举会被判非法，所以这里只认精确匹配（a*h == b*w）。
+        """
+        if height:
+            for a, b, label in cls._ASPECT_RATIO_LABELS:
+                if width * b == height * a:
+                    return label
+        return "自定义"
+
+    def _apply_size_override(self, workflow: dict, width: int = None, height: int = None) -> int:
+        """把出图尺寸写入工作流的 Latent 尺寸节点。
+
+        目标节点：class_type 含 latent/params 且 inputs 里 width/height 都是
+        数字字面量（非连线）的节点，如 EmptyLatentImage / EmptySD3LatentImage。
+        显式传入 width/height（如 /画 指令末尾的分辨率）时优先使用；否则在
+        image_size.enabled 开启时使用配置值；两者都没有则不修改（工作流默认）。
+        改写时遵守节点 inputs.multiple 的取整要求（向下取整到该倍数，缺省 8），
+        并同步 inputs.aspect_ratio：宽高比精确命中枚举（如 9:16 (Portrait
+        Widescreen)）则写枚举串，否则写「自定义」，否则部分自定义节点校验
+        会直接报错。返回更新的节点数。
+        """
+        if width is not None and height is not None:
+            target_w, target_h = int(width), int(height)
+            source = "指令参数"
+        elif getattr(self, "size_override_enabled", False):
+            target_w, target_h = self.size_width, self.size_height
+            source = "配置覆盖"
+        else:
+            return 0
+        updated = 0
+        for node_id, node in (workflow or {}).items():
+            if not isinstance(node, dict):
+                continue
+            cls = str(node.get("class_type", "")).lower()
+            if "latent" not in cls and "params" not in cls:
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            w, h = inputs.get("width"), inputs.get("height")
+            if not isinstance(w, (int, float)) or isinstance(w, bool):
+                continue
+            if not isinstance(h, (int, float)) or isinstance(h, bool):
+                continue
+            step = inputs.get("multiple")
+            if isinstance(step, (int, float)) and not isinstance(step, bool) and int(step) >= 2:
+                step = int(step)
+            else:
+                step = 8
+            new_w = max(step, (int(target_w) // step) * step)
+            new_h = max(step, (int(target_h) // step) * step)
+            new_ratio = self._exact_aspect_ratio(new_w, new_h)
+            inputs["width"] = new_w
+            inputs["height"] = new_h
+            if new_ratio and isinstance(inputs.get("aspect_ratio"), str):
+                inputs["aspect_ratio"] = new_ratio
+            updated += 1
+            logger.info(
+                f"[ComfyUI] size override ({source}): node {node_id} ({node.get('class_type')}) "
+                f"{w}x{h} -> {new_w}x{new_h}"
+                + (f" aspect_ratio={inputs['aspect_ratio']}" if inputs.get("aspect_ratio") else "")
+            )
+        return updated
+
+    async def generate(self, prompt, lora_selections=None, img_width=None, img_height=None):
+        """Generate an image with the current workflow.
+
+        img_width/img_height 为指令显式分辨率，优先于 image_size 配置覆盖；
+        两者都未提供且配置覆盖未开启时保持工作流默认分辨率。
+        """
         client_id = str(random.randint(100000, 999999))
         try:
             workflow = self._load_workflow()
@@ -1716,6 +1817,8 @@ class ComfyUI:
             self._inject_params(workflow, prompt, resolved_loras)
         except ValueError as exc:
             return None, str(exc)
+
+        self._apply_size_override(workflow, img_width, img_height)
 
         async with aiohttp.ClientSession() as session:
             payload = {"prompt": workflow, "client_id": client_id}

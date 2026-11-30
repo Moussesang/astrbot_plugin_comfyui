@@ -121,7 +121,89 @@
       toast(r.message || "已切换");
       loadStatus();
       loadWorkflows();
+      loadSize();
     }).catch(function (e) { toast("切换失败：" + (e.message || e)); });
+  }
+
+  /* ---------- 出图尺寸编辑 ---------- */
+  var RATIO_PRESETS = [
+    { v: "1024x1024", a: 1, b: 1 },
+    { v: "832x1248", a: 2, b: 3 },
+    { v: "1248x832", a: 3, b: 2 },
+    { v: "864x1152", a: 3, b: 4 },
+    { v: "1152x864", a: 4, b: 3 },
+    { v: "720x1280", a: 9, b: 16 },
+    { v: "1280x720", a: 16, b: 9 },
+    { v: "2688x1152", a: 21, b: 9 },
+  ];
+
+  function renderSize(d) {
+    var saveBtn = $("saveSize");
+    if (!d || d.width == null || d.height == null) {
+      $("sizeMeta").textContent = "无法读取（当前工作流没有尺寸节点）";
+      $("sizeW").value = "";
+      $("sizeH").value = "";
+      $("sizeRatio").value = "";
+      saveBtn.disabled = true;
+      return;
+    }
+    $("sizeMeta").textContent = (d.workflow || "当前工作流") + (d.aspect_ratio ? " · " + d.aspect_ratio : "");
+    $("sizeW").value = d.width;
+    $("sizeH").value = d.height;
+    saveBtn.disabled = false;
+    syncRatio(d.aspect_ratio || "");
+  }
+
+  function syncRatio(ar) {
+    var w = parseInt($("sizeW").value, 10);
+    var h = parseInt($("sizeH").value, 10);
+    var sel = $("sizeRatio");
+    sel.value = "";
+    if (!w || !h) return;
+    // 先按服务端返回的 aspect_ratio（如 "9:16 (Portrait Widescreen)"）匹配预设比例
+    if (ar) {
+      var m = String(ar).match(/^(\d+)\s*:\s*(\d+)/);
+      if (m) {
+        var a = Number(m[1]), b = Number(m[2]);
+        for (var i = 0; i < RATIO_PRESETS.length; i++) {
+          if (RATIO_PRESETS[i].a === a && RATIO_PRESETS[i].b === b) { sel.value = RATIO_PRESETS[i].v; return; }
+        }
+      }
+    }
+    // 否则按当前宽高精确匹配预设
+    for (var j = 0; j < sel.options.length; j++) {
+      var v = sel.options[j].value;
+      if (!v) continue;
+      var p = v.split("x");
+      if (Number(p[0]) === w && Number(p[1]) === h) { sel.value = v; break; }
+    }
+  }
+
+  function applyRatio() {
+    var v = $("sizeRatio").value;
+    if (!v) return;
+    var p = v.split("x");
+    $("sizeW").value = p[0];
+    $("sizeH").value = p[1];
+  }
+
+  function saveSize() {
+    var w = parseInt($("sizeW").value, 10);
+    var h = parseInt($("sizeH").value, 10);
+    if (!w || !h) { toast("请先填写宽和高"); return; }
+    if (w < 64 || h < 64 || w > 4096 || h > 4096) { toast("宽高需在 64..4096 之间"); return; }
+    apiPost("page/set-workflow-size", { width: w, height: h }).then(function (r) {
+      toast(r.message || ("已保存 " + w + " × " + h));
+      loadSize();
+      loadStatus();
+    }).catch(function (e) { toast("保存失败：" + (e.message || e)); });
+  }
+
+  function loadSize() {
+    apiGet("page/workflow-size").then(renderSize).catch(function (e) {
+      $("sizeMeta").textContent = e.message || "读取失败";
+      $("saveSize").disabled = true;
+    });
   }
 
   /* ---------- 历史 ---------- */
@@ -288,6 +370,7 @@
   function loadAll() {
     loadStatus();
     loadWorkflows();
+    loadSize();
     loadHistory();
   }
 
@@ -301,6 +384,10 @@
     });
     $("copyPrompt").addEventListener("click", copyPrompt);
     $("deleteImg").addEventListener("click", deleteCurrent);
+    $("sizeRatio").addEventListener("change", applyRatio);
+    $("sizeW").addEventListener("input", function () { syncRatio(""); });
+    $("sizeH").addEventListener("input", function () { syncRatio(""); });
+    $("saveSize").addEventListener("click", saveSize);
     var dImg = $("dImg");
     dImg.title = "点击查看大图";
     dImg.addEventListener("click", openLightbox);
