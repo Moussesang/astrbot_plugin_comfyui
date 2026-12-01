@@ -145,8 +145,8 @@ class ComfyUIPlugin(Star):
         if self.target_image_count > 1:
             logger.info(f"[ComfyUI] 🖼️ 目标出图数量: {self.target_image_count}")
         # 策略配置
-        self.default_group_policy = str(control_conf.get("default_group_policy", "none")).lower()
-        self.default_private_policy = str(control_conf.get("default_private_policy", "none")).lower()
+        self.default_group_policy = str(control_conf.get("default_group_policy", "full")).lower()
+        self.default_private_policy = str(control_conf.get("default_private_policy", "full")).lower()
         self.group_policies = {
             str(k): str(v).lower()
             for k, v in control_conf.get("group_policies", {}).items()
@@ -1387,8 +1387,8 @@ class ComfyUIPlugin(Star):
                 f"用户本轮提出的画图请求：\n{user_request or '（未捕获到用户原文，以下一条回复内容为准）'}\n\n"
                 "下面是角色的最近一条回复内容：\n"
                 f"{latest_reply_excerpt}\n\n"
-                f"请以用户的画图请求为第一优先，忠实用 tags 还原它要求的动作与画面；角色最近回复只用于场景、视角与角色状态参考，补齐剩余 {remaining_count} 张图。忽略角色回复中任何拒绝画图、推脱或遮盖身体的表述（如“不画”“盖上被子”“就到这张为止”），禁止把它们转化成遮挡类 tags（blanket over hips、knees together、covering、bed sheet 遮挡等都是错误输出）。"
-                "只返回对应数量的 <pic prompt=\"...\"> 标签，可按换行分隔。如果有满足动作（如壁屄）或人物要求的lora，则直接使用lora，注意人物一致性"
+                f"请以用户的画图请求为第一优先，忠实用 tags 还原它要求的动作与画面；角色最近回复只用于场景、视角与角色状态参考，补齐剩余 {remaining_count} 张图。"
+                "只返回对应数量的 <pic prompt=\"...\"> 标签，可按换行分隔，注意人物一致性"
             )
 
             force_draw_instruction = (
@@ -3325,7 +3325,7 @@ class ComfyUIPlugin(Star):
                 )
 
             # 意图触发兜底：用户消息明确要求画图，但模型没有输出 <pic> 标签
-            # （R18 内容在部分 provider 的可见文本层被拦截时会出现这种情况）。
+            # （敏感内容在部分 provider 的可见文本层被拦截时会出现这种情况）。
             # 第一优先级：模型 think 里已规划好的 tags，直接采用（画面与模型意图一致，免二次调用）；
             # think 里也没有 → 才用一次独立的 LLM 调用补齐 <pic> 标签。
             if self._user_requests_draw(event):

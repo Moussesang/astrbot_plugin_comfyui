@@ -54,7 +54,7 @@
   },
   "30": {
     "inputs": {
-      "ckpt_name": "JANKUV5NSFWTrainedNoobai_v50.safetensors"
+      "ckpt_name": "model.safetensors"
     },
     "class_type": "CheckpointLoaderSimple",
     "_meta": {
