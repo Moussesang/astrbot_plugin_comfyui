@@ -46,11 +46,11 @@ class _ComfyImageMarker:
         self.lora_selections = lora_selections or []
 
 @register(
-    "astrbot_plugin_comfyui",  
+    "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
-    "ComfyUI Pro 连接器",           
-    "1.2.0",
-    "https://github.com/Moussesang/astrbot_plugin_comfyui" 
+    "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
+    "2.9.6",
+    "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
     _FORCE_DRAW_CONTEXT_LIMIT = 12
