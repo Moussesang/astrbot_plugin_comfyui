@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 让 LLM 当你的分镜导演**
 
-`v2.9.5` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v2.9.6` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -393,6 +393,11 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 ## 十、更新日志
 
 
+
+### v2.9.6
+
+- **插件简介与文档完善**：重写 `metadata.yaml` 的插件描述（desc）与帮助（help），完整覆盖 LLM 智能绘图、工作流热切换、图生图、LoRA 选型、WebUI 画廊、敏感词与访问控制等核心能力，并给出快速上手步骤；tags 扩充（AI绘画 / 文生图 / 图生图 / 画廊）。
+- **版本号同步**：修复 `main.py` `@register` 中版本号仍为 1.2.0、描述仍为「ComfyUI Pro 连接器」的遗留不一致，现与 `metadata.yaml`（2.9.6 / ComfyUI_Remix）保持一致。
 
 ### v2.9.5
 
