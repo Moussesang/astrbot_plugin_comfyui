@@ -99,6 +99,20 @@ class ComfyUI:
             self.max_lora_count = max(1, int(lora_conf.get("max_lora_count", 4) or 4))
         except (TypeError, ValueError):
             self.max_lora_count = 4
+        # schema 用 int 百分比（如 50 表示 0.5），兼容直接传小数
+        def _to_ratio(value, default):
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                return default
+            if value > 4.0:  # 0~4 是小数强度范围，更大值按百分比解读
+                value = value / 100.0
+            return value
+
+        self.lora_strength_min = _to_ratio(lora_conf.get("lora_strength_min"), 0.0)
+        self.lora_strength_max = _to_ratio(lora_conf.get("lora_strength_max"), 1.5)
+        if self.lora_strength_max < self.lora_strength_min:
+            self.lora_strength_min, self.lora_strength_max = self.lora_strength_max, self.lora_strength_min
         self.lora_scan_roots = self._parse_lora_scan_roots(lora_conf.get("scan_directories", ""))
         try:
             self.max_trigger_options_per_lora = max(
@@ -209,6 +223,22 @@ class ComfyUI:
             return float(value)
         except (TypeError, ValueError):
             return float(default)
+
+    def _clamp_lora_strength(self, value, raw_name: str, kind: str = "strength") -> float:
+        low = float(self.lora_strength_min)
+        high = float(self.lora_strength_max)
+        if high < low:
+            low, high = high, low
+        try:
+            number = float(value)
+        except (TypeError, ValueError):
+            number = low
+        clamped = min(max(number, low), high)
+        if clamped != number:
+            logger.warning(
+                f"[ComfyUI] LoRA {kind}强度 {number} 超出配置区间 [{low}, {high}]，已钳制: {raw_name}"
+            )
+        return clamped
 
     @staticmethod
     def _format_lora_strength(value: float) -> str:
@@ -474,8 +504,18 @@ class ComfyUI:
             cleaned.append(text)
         return cleaned
 
+    @staticmethod
+    def _safe_root_mtime(path) -> float:
+        try:
+            return os.path.getmtime(path)
+        except OSError:
+            return -1.0
+
     def _scan_lora_catalog(self) -> list:
-        cache_key = tuple(str(path) for path in self.lora_scan_roots)
+        # 缓存 key 加入各扫描根目录的 mtime：目录内容变动时自动失效重扫
+        cache_key = tuple(
+            (str(path), self._safe_root_mtime(path)) for path in self.lora_scan_roots
+        )
         now = time.monotonic()
         if (
             self._lora_scan_cache_key == cache_key
@@ -572,7 +612,9 @@ class ComfyUI:
                     unique_key = f"{entry.get('loader_name') or entry.get('display_name')}#{suffix}"
                 catalog[unique_key] = entry
 
-            lookup = self._build_lora_lookup(catalog)
+            # P3a 增量维护 lookup：只登记本条 entry 的别名，避免每条全量重建 O(n^2)。
+            for normalized in self._iter_lora_lookup_keys(entry):
+                lookup.setdefault(normalized, matched_key or unique_key)
 
         return catalog
 
@@ -632,7 +674,9 @@ class ComfyUI:
             incoming["prompt_hints"] = prompt_hints
             incoming["trigger_options"] = trigger_words
             self._merge_lora_entry(entry, incoming)
-            lookup = self._build_lora_lookup(catalog)
+            # P3a 增量维护 lookup：合并可能引入新别名，只登记 incoming 的别名。
+            for normalized in self._iter_lora_lookup_keys(incoming):
+                lookup.setdefault(normalized, matched_key)
 
         return catalog
 
@@ -814,7 +858,7 @@ class ComfyUI:
         resolved = []
         seen = set()
         clear_defaults = False
-        for item in selections:
+        for idx, item in enumerate(selections):
             if not isinstance(item, dict):
                 continue
 
@@ -829,15 +873,33 @@ class ComfyUI:
 
             matched_key = lookup.get(normalized_name)
             if not matched_key:
-                logger.info(f"[ComfyUI] LoRA not found in current workflow: {raw_name}")
+                # P2b 兜底：解析时把含冒号的名字按 rsplit(":", 2) 拆过，未命中时用原始
+                # token（raw_token）及其逐级去尾冒号变体再试，兼容 "character:v2" 这类名字。
+                raw_token = str(item.get("raw_token") or "").strip()
+                if raw_token:
+                    for candidate in self._iter_lora_name_fallbacks(raw_token):
+                        matched_key = lookup.get(self._normalize_lora_key(candidate))
+                        if matched_key:
+                            raw_name = candidate
+                            break
+            if not matched_key:
+                logger.warning(f"[ComfyUI] LoRA not found in current workflow: {raw_name}")
                 continue
             if matched_key in seen:
                 continue
 
             entry = catalog[matched_key]
-            strength = self._coerce_lora_strength(item.get("strength"), entry.get("default_strength", 1.0))
-            clip_strength = self._coerce_lora_strength(
-                item.get("clip_strength"), entry.get("default_clip_strength", strength)
+            strength = self._clamp_lora_strength(
+                self._coerce_lora_strength(item.get("strength"), entry.get("default_strength", 1.0)),
+                raw_name,
+                "strength",
+            )
+            clip_strength = self._clamp_lora_strength(
+                self._coerce_lora_strength(
+                    item.get("clip_strength"), entry.get("default_clip_strength", strength)
+                ),
+                raw_name,
+                "clip",
             )
             valid_trigger_indexes = []
             selected_prompt_hints = []
@@ -878,11 +940,44 @@ class ComfyUI:
             seen.add(matched_key)
 
             if len(resolved) >= self.max_lora_count:
+                remaining = [
+                    str(sel.get("name") or "").strip()
+                    for sel in selections[idx + 1 :]
+                    if isinstance(sel, dict)
+                    and str(sel.get("name") or "").strip()
+                    and sel.get("control") != "clear_defaults"
+                ]
+                if remaining:
+                    logger.warning(
+                        f"[ComfyUI] LoRA 选中数量超过 max_lora_count={self.max_lora_count}，已截断丢弃: {', '.join(remaining)}"
+                    )
                 break
 
         if clear_defaults:
             resolved.insert(0, {"name": LORA_CLEAR_DEFAULTS_TOKEN, "control": "clear_defaults"})
         return resolved
+
+    @staticmethod
+    def _iter_lora_name_fallbacks(raw_token: str):
+        """逐级去掉尾部冒号段："A:v2:0.8" -> A:v2:0.8, A:v2, A"""
+        token = str(raw_token or "").strip()
+        if not token:
+            return
+        yield token
+        while ":" in token:
+            token = token.rsplit(":", 1)[0].strip()
+            if not token:
+                return
+            yield token
+
+    async def warm_lora_context_async(self):
+        """在事件循环线程外预热 LoRA 上下文缓存，避免目录扫描阻塞主循环。"""
+        if not self.lora_control_enabled:
+            return
+        try:
+            await asyncio.to_thread(self.get_lora_runtime_context)
+        except Exception as exc:
+            logger.warning(f"[ComfyUI] LoRA 上下文预热失败: {exc}")
 
     def _inject_selected_lora_prompt_hints(self, prompt: str, selections: list):
         if not (self.inject_selected_lora_hints and selections):

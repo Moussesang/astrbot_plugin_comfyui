@@ -49,7 +49,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "2.9.6",
+    "2.9.7",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -70,6 +70,19 @@ class ComfyUIPlugin(Star):
         r'<pic\b(?P<prefix>[^>]*\bprompt=)(?P<quote>["\'])(?P<prompt>.*?)</pic>',
         flags=re.DOTALL | re.IGNORECASE,
     )
+    # P1a: <lora picks> 标签统一正则（单双引号都认，抽成类常量避免四处重复漂移）
+    _LORA_PICKS_PATTERN = re.compile(
+        r'<lora\b[^>]*\bpicks=(?P<quote>["\'])(?P<picks>.*?)(?P=quote)[^>]*?/?>(?:\s*</lora>)?',
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    # 兜底：引号缺失或残缺的 <lora ...> 控制标签整体剥除
+    _LORA_TAG_ANY_PATTERN = re.compile(r'<lora\b[^>]*>?', flags=re.IGNORECASE)
+    # P1b: A1111 风格内联标签 <lora:name:strength(:clip)>
+    _LORA_INLINE_PATTERN = re.compile(
+        r'<lora:(?P<name>[^<>:"\']+)(?::(?P<strength>[0-9.+-]+))?(?::(?P<clip>[0-9.+-]+))?>',
+        flags=re.IGNORECASE,
+    )
+
     # 模型（尤其是中文模型）经常把属性引号写成中文/全角引号，正则只认半角引号。
     # 这里做单字符替换以保持字符串长度不变，便于按 span 删除原文中的标签。
     _PIC_QUOTE_TRANSLATION = str.maketrans({
@@ -482,6 +495,8 @@ class ComfyUIPlugin(Star):
     async def inject_system_prompt(self, event: AstrMessageEvent, req):
         """注入系统提示词 + 清理历史中的绘图提示词"""
         try:
+            # P3b：事件循环线程外预热 LoRA 目录扫描缓存，避免首轮绘图时同步扫描阻塞主循环
+            await self.api.warm_lora_context_async()
             my_prompt = self._get_comfy_system_prompt()
 
             if my_prompt:
@@ -564,12 +579,11 @@ class ComfyUIPlugin(Star):
             and f.name.casefold() not in self._BUILTIN_WORKFLOW_FILES
         )
 
-    @staticmethod
-    def _strip_comfy_control_tags(text: str, remove_think: bool = False) -> str:
+    def _strip_comfy_control_tags(self, text: str, remove_think: bool = False) -> str:
         if not isinstance(text, str):
             return text
 
-        cleaned = re.sub(r'<lora\s+picks=".*?"\s*/?>', "", text, flags=re.DOTALL | re.IGNORECASE)
+        cleaned = self._strip_lora_control_markup(text)
         pic_matches = ComfyUIPlugin._find_pic_prompt_matches(cleaned)
         cleaned = ComfyUIPlugin._remove_text_spans(
             cleaned,
@@ -765,7 +779,8 @@ class ComfyUIPlugin(Star):
     def _normalize_lora_key(value) -> str:
         if value is None:
             return ""
-        return re.sub(r"\s+", "", str(value)).casefold()
+        # P3c：与 comfyui_api 侧保持一致，反斜杠路径归一成斜杠
+        return re.sub(r"\s+", "", str(value).replace("\\", "/")).casefold()
 
     def _parse_lora_pick_string(self, raw_text: str) -> list:
         if not raw_text:
@@ -827,6 +842,8 @@ class ComfyUIPlugin(Star):
                     "strength": strength,
                     "clip_strength": clip_strength,
                     "trigger_indexes": trigger_indexes,
+                    # P2b：保留原始 token，resolve 未命中时用它做逐级去尾冒号兜底
+                    "raw_token": token,
                 }
             )
 
@@ -840,6 +857,13 @@ class ComfyUIPlugin(Star):
             seen.add(key)
         return deduped
 
+    def _strip_lora_control_markup(self, text: str) -> str:
+        """剥除 <lora picks="..."> 与残缺的 <lora ...> 控制标签（P1a）。"""
+        cleaned = self._LORA_PICKS_PATTERN.sub("", text)
+        # 兜底：单引号或残缺引号的 picks 标签上面的正则吃不到，整体剥掉防漏进聊天
+        cleaned = self._LORA_TAG_ANY_PATTERN.sub("", cleaned)
+        return cleaned
+
     def _extract_lora_control_tags(self, text: str):
         if not isinstance(text, str) or not text:
             return text, []
@@ -847,15 +871,40 @@ class ComfyUIPlugin(Star):
         collected = []
 
         def repl(match):
-            collected.extend(self._parse_lora_pick_string(match.group(1)))
+            collected.extend(self._parse_lora_pick_string(match.group("picks")))
             return ""
 
-        cleaned = re.sub(
-            r'<lora\s+picks="(.*?)"\s*/?>',
-            repl,
-            text,
-            flags=re.DOTALL | re.IGNORECASE,
-        )
+        cleaned = self._LORA_PICKS_PATTERN.sub(repl, text)
+
+        # P1b：A1111 风格内联标签 <lora:name:strength(:clip)> —— ComfyUI 端不解析这种写法，
+        # 留在正文里只会漏进聊天；解析进 selections 并从正文剥除。
+        def inline_repl(match):
+            name = (match.group("name") or "").strip()
+            if not name:
+                return ""
+            parsed = self._parse_lora_pick_string(name)
+            if parsed:
+                item = parsed[0]
+                try:
+                    strength = float(match.group("strength")) if match.group("strength") else None
+                except (TypeError, ValueError):
+                    strength = None
+                try:
+                    clip = float(match.group("clip")) if match.group("clip") else None
+                except (TypeError, ValueError):
+                    clip = None
+                if strength is not None:
+                    item["strength"] = strength
+                if clip is not None:
+                    item["clip_strength"] = clip
+                if not item.get("raw_token"):
+                    item["raw_token"] = match.group(0)
+                collected.append(item)
+            return ""
+
+        cleaned = self._LORA_INLINE_PATTERN.sub(inline_repl, cleaned)
+        # 兜底：残缺/单引号的 <lora ...> 开标签上面两条正则都吃不到，整体剥掉防漏进提示词
+        cleaned = self._LORA_TAG_ANY_PATTERN.sub("", cleaned)
         cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
         return cleaned, collected
 
@@ -934,18 +983,13 @@ class ComfyUIPlugin(Star):
         return "".join(parts)
 
     def _extract_prompt_lora_pairs(self, full_text: str) -> list:
-        token_pattern = re.compile(
-            r'<lora\s+picks="(.*?)"\s*/?>',
-            flags=re.DOTALL | re.IGNORECASE,
-        )
-
         tokens = []
-        for match in token_pattern.finditer(full_text or ""):
+        for match in self._LORA_PICKS_PATTERN.finditer(full_text or ""):
             tokens.append(
                 {
                     "type": "lora",
                     "start": match.start(),
-                    "lora_raw": match.group(1) or "",
+                    "lora_raw": match.group("picks") or "",
                 }
             )
         for match in self._find_pic_prompt_matches(full_text or ""):
@@ -972,6 +1016,14 @@ class ComfyUIPlugin(Star):
                 }
             )
             pending_loras = []
+
+        # P2a：循环结束后仍未归属的 pending_loras（如标签写在最后一个 <pic> 之后）
+        # 归属到最后一个 pic，而不是静默丢弃。
+        if pending_loras:
+            if pairs:
+                pairs[-1]["lora_selections"] = pairs[-1].get("lora_selections") + pending_loras
+            else:
+                pairs.append({"prompt": "", "lora_selections": pending_loras})
 
         return pairs
 
@@ -3406,7 +3458,7 @@ class ComfyUIPlugin(Star):
                 text = re.sub(r'<think>.*?</think>', '', text, flags=re.DOTALL)
                 text = re.sub(r'</?ctx>', '', text)
                 text = re.sub(r'</pic>', '', text, flags=re.IGNORECASE)
-                text = re.sub(r'<lora\s+picks=".*?"\s*/?>', '', text, flags=re.DOTALL | re.IGNORECASE)
+                text = self._strip_lora_control_markup(text)
                 text = re.sub(r'</?render\b[^>]*>', '', text, flags=re.IGNORECASE)
                 text = self._strip_prompt_residue(text)
                 text = text.strip()

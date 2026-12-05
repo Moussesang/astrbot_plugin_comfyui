@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 让 LLM 当你的分镜导演**
 
-`v2.9.6` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v2.9.7` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -393,6 +393,15 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 ## 十、更新日志
 
 
+
+### v2.9.7
+
+- **LoRA 标签解析健壮性**：`<lora picks>` 支持单引号写法；残缺引号/未闭合的 lora 标签不再漏进聊天或提示词。
+- **A1111 风格内联标签**：支持 `<lora:名字:强度>` 写法，正确解析并从提示词中剥除（此前会留在正文里导致 ComfyUI 端无法解析的残留）。
+- **含冒号的 LoRA 名字不再误拆**：解析保留原始 token，未命中时按原始 token 逐级去尾冒号回退重试（如 `character:v2:0.8` → `character:v2` → `character`）。
+- **强度上下限可配置**：新增 `lora_strength_min` / `lora_strength_max`（百分比，默认 0~150 即 0~1.5），越界自动钳制并输出告警。
+- **末尾悬空 LoRA 不再丢弃**：多段 prompt 中位于末尾、未跟随 `<pic>` 的 LoRA 指定归属最后一个画图请求。
+- **扫描与日志优化**：LoRA 目录扫描增量维护别名索引（去掉 O(n²) 重建）、事件循环外异步预热、扫描缓存纳入根目录 mtime；未命中与超限截断日志升级为 warning 并带名字。
 
 ### v2.9.6
 
