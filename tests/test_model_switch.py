@@ -114,5 +114,55 @@ class ModelSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("阻止写入", message)
 
 
+class PerGenerationLoraTests(unittest.IsolatedAsyncioTestCase):
+    async def test_generate_posts_lora_changes_without_mutating_source_workflow(self):
+        source = {
+            "10": {"inputs": {"loras": {"__value__": [
+                {"name": "default-a.safetensors", "active": True, "strength": "0.7", "clipStrength": "0.7"},
+                {"name": "default-b.safetensors", "active": True, "strength": "1", "clipStrength": "1"},
+            ]}}}
+        }
+        selections = [
+            {"name": "!clear_defaults", "control": "clear_defaults"},
+            {"name": "default-a.safetensors", "strength": 0.35, "clip_strength": 0.6},
+        ]
+        api = ComfyUI.__new__(ComfyUI)
+        api.lora_control_enabled = True
+        api.keep_workflow_defaults_when_selected = True
+        api._load_workflow = lambda: json.loads(json.dumps(source))
+        api.resolve_lora_selections = lambda requested: selections
+        api._inject_selected_lora_prompt_hints = lambda prompt, resolved: (prompt, [])
+        api._inject_params = lambda workflow, prompt, resolved: api._apply_lora_selections(workflow, resolved)
+        api._apply_size_override = lambda workflow, width, height: 0
+        api.url = "http://comfy.invalid"
+        posted = {}
+
+        class Response:
+            status = 400
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+
+        class Session:
+            def __init__(self, **kwargs): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            def post(self, url, json):
+                posted.update(json)
+                return Response()
+
+        with patch("comfyui_api.aiohttp.ClientSession", Session):
+            image, error = await api.generate("test prompt", lora_selections=selections)
+
+        self.assertIsNone(image)
+        self.assertIn("连接 ComfyUI 失败", error)
+        posted_items = posted["prompt"]["10"]["inputs"]["loras"]["__value__"]
+        self.assertEqual(posted_items[0]["active"], True)
+        self.assertEqual(posted_items[0]["strength"], "0.35")
+        self.assertEqual(posted_items[0]["clipStrength"], "0.6")
+        self.assertEqual(posted_items[1]["active"], False)
+        self.assertEqual(source["10"]["inputs"]["loras"]["__value__"][0]["strength"], "0.7")
+        self.assertEqual(source["10"]["inputs"]["loras"]["__value__"][1]["active"], True)
+
+
 if __name__ == "__main__":
     unittest.main()

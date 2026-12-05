@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 让 LLM 当你的分镜导演**
 
-`v2.9.8` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v3.0.0` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -393,6 +393,12 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 ---
 
 ## 十、更新日志
+
+### v3.0.0
+
+- **WebUI 模型切换**：Checkpoint/UNet 加载器候选依当前工作流分类显示，按模型序号选择并保存到工作流；自动备份，分类依据工作流/文件名提示，最终兼容性由 ComfyUI 校验。
+- **单次生成与 LoRA 控制**：WebUI 可编辑提示词、启用 LoRA、调整 strength/clip strength、选择触发词并提交生成；本次选择作为精确集合，仅作用于当前生成，不写回工作流。
+- **访问与输入校验**：使用 Dashboard 登录身份、应用私聊敏感词/冷却设置；校验 LoRA 清单、数量、强度与触发词索引，并支持任务状态查询。
 
 ### v2.9.8
 

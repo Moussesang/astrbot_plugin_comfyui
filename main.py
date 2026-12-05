@@ -7,6 +7,7 @@ import json
 import shutil
 import asyncio
 import copy
+import math
 from pathlib import Path
 from astrbot.api.event import filter, AstrMessageEvent, MessageEventResult
 from astrbot.api.star import Context, Star, register
@@ -21,6 +22,11 @@ try:
 except Exception:
     _quart_jsonify = None
     _quart_request = None
+
+try:
+    from astrbot.api.web import request as _plugin_web_request
+except Exception:
+    _plugin_web_request = None
 try:
     from PIL import Image as PILImage
     HAS_PIL = True
@@ -49,7 +55,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "2.9.8",
+    "3.0.0",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -123,6 +129,8 @@ class ComfyUIPlugin(Star):
         self.history_path = self.data_dir / "history.jsonl"
         self.thumb_dir = self.data_dir / "thumb_cache"
         self._page_lock = asyncio.Lock()
+        self._page_generation_tasks = {}
+        self._page_generation_cooldowns = {}
 
         
         # ====== 4. 更新 UI 配置 ======
@@ -1542,6 +1550,11 @@ class ComfyUIPlugin(Star):
             ("page/image", self.page_image, ["GET"], "ComfyUI 原图"),
             ("page/workflows", self.page_workflows, ["GET"], "ComfyUI 工作流列表"),
             ("page/switch-workflow", self.page_switch_workflow, ["POST"], "ComfyUI 切换工作流"),
+            ("page/models", self.page_models, ["GET"], "ComfyUI 工作流模型候选"),
+            ("page/set-model", self.page_set_model, ["POST"], "ComfyUI 切换并保存工作流模型"),
+            ("page/loras", self.page_loras, ["GET"], "ComfyUI 工作流 LoRA 候选"),
+            ("page/generate", self.page_generate, ["POST"], "ComfyUI 生成单张图片"),
+            ("page/generation-status", self.page_generation_status, ["GET"], "ComfyUI 读取单次生成状态"),
             ("page/workflow-size", self.page_workflow_size, ["GET"], "ComfyUI 工作流分辨率"),
             ("page/set-workflow-size", self.page_set_workflow_size, ["POST"], "ComfyUI 修改工作流分辨率"),
             ("page/delete", self.page_delete, ["POST"], "ComfyUI 删除出图记录"),
@@ -1843,6 +1856,225 @@ class ComfyUIPlugin(Star):
             return {"status": "error", "message": f"切换失败: {e}"}
         logger.info(f"[ComfyUI] 视图页切换工作流 -> {file} (exists={exists})")
         return {"status": "ok", "data": {"exists": exists, "message": msg}}
+
+    def _plugin_page_identity(self) -> str:
+        request = _plugin_web_request
+        username = str(getattr(request, "username", "") or "").strip() if request is not None else ""
+        return username
+
+    async def page_models(self):
+        api = getattr(self, "api", None)
+        if not api:
+            return {"status": "error", "message": "ComfyUI API 未初始化"}
+        context = await api.get_model_switch_context()
+        if not context.get("loaders"):
+            return {"status": "error", "message": context.get("error", "当前工作流没有模型加载器"), "data": context}
+        return {"status": "ok", "data": context}
+
+    async def page_set_model(self):
+        body = await self._page_body()
+        identity = self._plugin_page_identity()
+        if not identity:
+            return {"status": "error", "message": "未能确认当前 Dashboard 用户"}
+        api = getattr(self, "api", None)
+        if not api:
+            return {"status": "error", "message": "ComfyUI API 未初始化"}
+        node_id = str(body.get("node_id", "")).strip()
+        model_name = str(body.get("model_name", "")).strip()
+        if not node_id or not model_name:
+            return {"status": "error", "message": "请指定加载器和模型"}
+        ok, message = await api.set_workflow_model(node_id, model_name)
+        if not ok:
+            return {"status": "error", "message": message}
+        return {"status": "ok", "data": {"message": message, "workflow": api.wf_filename}}
+
+    async def page_loras(self):
+        identity = self._plugin_page_identity()
+        if not identity:
+            return {"status": "error", "message": "未能确认当前 Dashboard 用户"}
+        api = getattr(self, "api", None)
+        if not api:
+            return {"status": "error", "message": "ComfyUI API 未初始化"}
+        strength_min = float(getattr(api, "lora_strength_min", 0.0))
+        strength_max = float(getattr(api, "lora_strength_max", 1.5))
+        if not self.lora_control_enabled:
+            return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": False, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": []}}
+        try:
+            context = await asyncio.to_thread(api.get_lora_runtime_context)
+        except Exception as exc:
+            return {"status": "error", "message": f"读取 LoRA 列表失败：{exc}"}
+        if not context.get("supported"):
+            return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": True, "supported": False, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": []}}
+        catalog = []
+        for name, item in (context.get("catalog") or {}).items():
+            catalog.append({
+                "name": str(item.get("workflow_name") or item.get("loader_name") or name),
+                "display_name": str(item.get("display_name") or name),
+                "description": str(item.get("description") or ""),
+                "default_active": bool(item.get("default_active")),
+                "default_strength": api._coerce_lora_strength(item.get("default_strength"), 1.0),
+                "default_clip_strength": api._coerce_lora_strength(item.get("default_clip_strength"), 1.0),
+                "trigger_options": [str(x) for x in item.get("trigger_options", []) if str(x).strip()],
+                "tags": [str(x) for x in item.get("tags", []) if str(x).strip()],
+            })
+        return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": True, "supported": True, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": catalog}}
+
+    async def page_generate(self):
+        body = await self._page_body()
+        identity = self._plugin_page_identity()
+        if not identity:
+            return {"status": "error", "message": "未能确认当前 Dashboard 用户"}
+        if self.lockdown and identity not in self.admin_user_ids:
+            return {"status": "error", "message": "🔒 绘图功能全局锁定，仅超级管理员可用"}
+        api = getattr(self, "api", None)
+        if not api:
+            return {"status": "error", "message": "ComfyUI API 未初始化"}
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return {"status": "error", "message": "请先填写提示词"}
+        if len(prompt) > 4000:
+            return {"status": "error", "message": "提示词最多 4000 字符"}
+        prompt = self._strip_prompt_residue(prompt.strip())
+        prompt = re.sub(r"<think[^>]*>.*?</think>", "", prompt, flags=re.S | re.I).strip()
+        if not prompt:
+            return {"status": "error", "message": "提示词为空"}
+
+        # Dashboard page is private-chat scope: use the configured private policy, never browser-supplied policy.
+        sensitive = self._find_sensitive_words(prompt, policy=self.default_private_policy)
+        is_admin = identity in self.admin_user_ids
+        if sensitive and not (is_admin and self.admin_bypass_sensitive):
+            return {"status": "error", "message": "触发敏感词：" + "、".join(sensitive[:5])}
+
+        last_time = self._page_generation_cooldowns.get(identity, 0.0)
+        elapsed = time.time() - last_time
+        if not (is_admin and self.admin_bypass_cooldown) and elapsed < self.cooldown_seconds:
+            return {"status": "error", "message": f"冷却中，请在 {max(1, int(self.cooldown_seconds - elapsed))} 秒后重试"}
+
+        raw_loras = body.get("loras", [])
+        clear_defaults = body.get("clear_defaults", False)
+        if not isinstance(raw_loras, list) or not isinstance(clear_defaults, bool):
+            return {"status": "error", "message": "LoRA 选择格式无效"}
+        max_loras = max(0, int(getattr(api, "max_lora_count", 4) or 0))
+        if len(raw_loras) > max_loras:
+            return {"status": "error", "message": f"最多选择 {max_loras} 个 LoRA"}
+        if (raw_loras or clear_defaults) and not self.lora_control_enabled:
+            return {"status": "error", "message": "LoRA 控制当前未启用"}
+
+        if self.lora_control_enabled:
+            context = await asyncio.to_thread(api.get_lora_runtime_context)
+        else:
+            context = {"supported": False, "catalog": {}}
+        catalog = context.get("catalog", {})
+        lookup = api._build_lora_lookup(catalog)
+        selections = []
+        seen = set()
+        try:
+            strength_min = float(api.lora_strength_min)
+            strength_max = float(api.lora_strength_max)
+        except (TypeError, ValueError, AttributeError):
+            strength_min, strength_max = -2.0, 2.0
+        if strength_min > strength_max:
+            strength_min, strength_max = strength_max, strength_min
+        for raw in raw_loras:
+            if not isinstance(raw, dict):
+                return {"status": "error", "message": "LoRA 参数格式无效"}
+            name = raw.get("name")
+            if not isinstance(name, str) or not name.strip():
+                return {"status": "error", "message": "LoRA 名称无效"}
+            name = name.strip()
+            key = lookup.get(api._normalize_lora_key(name))
+            if not key:
+                return {"status": "error", "message": f"LoRA 不在当前工作流目录中：{name[:80]}"}
+            if key in seen:
+                return {"status": "error", "message": f"重复选择 LoRA：{name[:80]}"}
+            seen.add(key)
+            item = catalog[key]
+            try:
+                strength = float(raw.get("strength", item.get("default_strength", 1.0)))
+                clip = float(raw.get("clip_strength", item.get("default_clip_strength", strength)))
+            except (TypeError, ValueError):
+                return {"status": "error", "message": f"LoRA 权重必须是数字：{name[:80]}"}
+            if not (math.isfinite(strength) and math.isfinite(clip)):
+                return {"status": "error", "message": f"LoRA 权重必须为有限数值：{name[:80]}"}
+            if not (strength_min <= strength <= strength_max and strength_min <= clip <= strength_max):
+                return {"status": "error", "message": f"LoRA 权重范围为 {strength_min:g}..{strength_max:g}：{name[:80]}"}
+            trigger_indexes = raw.get("trigger_indexes", [])
+            if not isinstance(trigger_indexes, list):
+                return {"status": "error", "message": f"LoRA 触发词选择格式无效：{name[:80]}"}
+            valid_indexes = set(range(1, len(item.get("trigger_options", [])) + 1))
+            if any(isinstance(index, bool) or not isinstance(index, int) or index not in valid_indexes for index in trigger_indexes):
+                return {"status": "error", "message": f"LoRA 触发词序号无效：{name[:80]}"}
+            if len(set(trigger_indexes)) != len(trigger_indexes):
+                return {"status": "error", "message": f"LoRA 触发词重复：{name[:80]}"}
+            selections.append({"name": name, "strength": strength, "clip_strength": clip, "trigger_indexes": trigger_indexes})
+
+        if (raw_loras or clear_defaults) and not context.get("supported"):
+            return {"status": "error", "message": "当前工作流没有可应用 LoRA 的加载器"}
+        # WebUI selection is an exact one-generation snapshot: always clear workflow defaults first.
+        if self.lora_control_enabled and context.get("supported"):
+            selections.insert(0, {"name": "!clear_defaults", "control": "clear_defaults"})
+
+        try:
+            width = body.get("width")
+            height = body.get("height")
+            width = int(width) if width not in (None, "") else None
+            height = int(height) if height not in (None, "") else None
+        except (TypeError, ValueError):
+            return {"status": "error", "message": "宽高必须为整数"}
+        if (width is None) != (height is None) or (width is not None and not (64 <= width <= 4096 and 64 <= height <= 4096)):
+            return {"status": "error", "message": "宽高需同时填写且在 64..4096 范围内"}
+
+        task_id = uuid.uuid4().hex
+        self._page_generation_cooldowns[identity] = time.time()
+        self._page_generation_tasks[task_id] = {"owner": identity, "status": "queued", "created_at": time.time(), "message": "已加入生成队列"}
+        asyncio.create_task(self._run_page_generation(task_id, identity, prompt, selections, width, height))
+        return {"status": "ok", "data": {"task_id": task_id, "status": "queued", "message": "已加入生成队列"}}
+
+    async def page_generation_status(self):
+        params = await self._page_params()
+        identity = self._plugin_page_identity()
+        task_id = str(params.get("task_id", "")).strip()
+        task = self._page_generation_tasks.get(task_id)
+        if not identity or not task or task.get("owner") != identity:
+            return {"status": "error", "message": "找不到该生成任务"}
+        return {"status": "ok", "data": {k: v for k, v in task.items() if k != "owner"}}
+
+    async def _run_page_generation(self, task_id, identity, prompt, selections, width=None, height=None):
+        task = self._page_generation_tasks.get(task_id)
+        if not task:
+            return
+        task.update(status="generating", message="正在生成…")
+        try:
+            rendered_prompt = self._sanitize_positive_prompt(prompt)
+            img_data, error = await self.api.generate(rendered_prompt, lora_selections=selections, img_width=width, img_height=height)
+            if not img_data:
+                task.update(status="failed", message=f"生成失败：{error}")
+                return
+            filename = f"{uuid.uuid4()}.png"
+            path = self.output_dir / filename
+            with open(path, "wb") as stream:
+                stream.write(img_data)
+            lora_labels = []
+            context = await asyncio.to_thread(self.api.get_lora_runtime_context)
+            catalog = context.get("catalog", {})
+            for selection in selections:
+                if selection.get("control"):
+                    continue
+                key = self.api._build_lora_lookup(catalog).get(self.api._normalize_lora_key(selection.get("name")))
+                entry = catalog.get(key, {}) if key else {}
+                lora_labels.append(f"{entry.get('display_name') or selection.get('name')} ({selection.get('strength')}/{selection.get('clip_strength')})")
+            await self._record_generation(filename, rendered_prompt, "WebUI 单次生成", lora_labels)
+            task.update(status="completed", message="生成完成", file=filename, prompt=rendered_prompt, loras=lora_labels)
+            logger.info(f"[ComfyUI] WebUI generation complete user={identity} file={filename}")
+        except Exception as exc:
+            logger.exception(f"[ComfyUI] WebUI generation failed task={task_id}: {exc}")
+            task.update(status="failed", message=f"生成失败：{str(exc)[:180]}")
+        finally:
+            finished_at = time.time()
+            task["finished_at"] = finished_at
+            for old_id, old in list(self._page_generation_tasks.items()):
+                if old_id != task_id and finished_at - float(old.get("created_at", finished_at)) > 3600:
+                    self._page_generation_tasks.pop(old_id, None)
 
     async def page_workflow_size(self):
         api = getattr(self, "api", None)
@@ -3369,12 +3601,10 @@ class ComfyUIPlugin(Star):
             return self.group_policies.get(gid, self.default_group_policy)
         return self.default_private_policy
 
-    def _find_sensitive_words(self, text: str, event: AstrMessageEvent = None):
+    def _find_sensitive_words(self, text: str, event: AstrMessageEvent = None, policy: str = None):
         if not text:
             return []
-        policy = "full"
-        if event is not None:
-            policy = self._get_policy_for_event(event)
+        policy = str(policy or (self._get_policy_for_event(event) if event is not None else "full")).lower()
 
         if policy == "none":
             return []
