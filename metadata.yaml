@@ -1,8 +1,8 @@
 name: astrbot_plugin_comfyui
 display_name: ComfyUI_Remix
-version: 2.9.7
+version: 2.9.8
 desc: AstrBot 的高级 ComfyUI 出图插件：支持 LLM 自然语言智能绘图（自然语言自动转英文 Danbooru tags 出图）、多工作流 API JSON 热切换（后台下拉框 / 指令切换，免重载插件）、图生图重绘（自动把当前工作流改造成 img2img）、采样节点 ID 自动识别与纠错、LoRA 堆 LLM 智能选型、出图尺寸与画幅比例配置、WebUI 历史画廊与工作流管理、分级敏感词过滤及群白名单 / 冷却 / 管理员访问控制。支持文生图与图生图工作流。
-help: 安装后在插件配置中填写 ComfyUI 服务地址（默认 127.0.0.1:8188），把工作流 Save (API Format) 导出的 JSON 放入 data/plugin_data/astrbot_plugin_comfyui/workflow/，重载插件两次即可在下拉框选择。聊天里直接说「帮我画……」即可智能出图；常用指令：/画图 <提示词>、/画图no、/重绘、/图生图（与图片同条消息发送）、/当前工作流、/comfy_ls、/comfy_use、/comfy_wl、/comfy帮助。完整文档见仓库 README。
+help: 安装后在插件配置中填写 ComfyUI 服务地址（默认 127.0.0.1:8188），把工作流 Save (API Format) 导出的 JSON 放入 data/plugin_data/astrbot_plugin_comfyui/workflow/，重载插件两次即可在下拉框选择。聊天里直接说「帮我画……」即可智能出图；常用指令：/画图 <提示词>、/画图no、/重绘、/图生图（与图片同条消息发送）、/当前工作流、/comfy_ls、/comfy_use、/comfy_model、/comfy_wl、/comfy帮助。/comfy_model list 查看当前工作流的模型候选并以数字切换（多加载器时需指定加载器序号）。完整文档见仓库 README。
 author: lumingya, Moussesang
 repo: https://github.com/Moussesang/astrbot_plugin_comfyui
 tags:

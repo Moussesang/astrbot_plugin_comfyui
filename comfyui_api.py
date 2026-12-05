@@ -4,6 +4,7 @@ import os
 import random
 import re
 import time
+import uuid
 from pathlib import Path
 
 import aiohttp
@@ -175,6 +176,147 @@ class ComfyUI:
             f"已切换至 {filename}，文件状态：{status}\n"
             f"当前节点设置: Positive={self.input_id}, Negative={self.neg_node_id}, Output={self.output_id or '自动'}"
         )
+
+    @staticmethod
+    def _model_family(value: str) -> str:
+        """按工作流/模型名称中的显式标记估算家族；不替代模型元数据验证。"""
+        text = str(value or "").replace("\\", "/").casefold()
+        # anime 标记优先于文件名中可能出现的 Krea2 字样，避免把 Anime
+        # workflow 错筛成 Krea2；Anima 是独立家族，先于泛 anime token。
+        if "anima" in text:
+            return "anima"
+        if re.search(r"noobai|illustrious|pony|novelai|waifu|anime|\bani[\s_-]*[0-9]", text):
+            return "anime"
+        if re.search(r"krea[\s_-]*2|krea2", text):
+            return "krea2"
+        if "moss" in text:
+            return "moss"
+        if re.search(r"z[\s_-]*image|zimage", text):
+            return "z-image"
+        if re.search(r"real\s*skin|realistic|real\s*photo|photoreal", text):
+            return "realism"
+        return "unknown"
+
+    @staticmethod
+    def _model_loader_spec(node: dict):
+        class_type = str(node.get("class_type", ""))
+        if class_type in ("UNETLoader", "UNETLoaderGGUF"):
+            return "unet_name", "UNet"
+        if class_type in ("CheckpointLoaderSimple", "CheckpointLoader"):
+            return "ckpt_name", "Checkpoint"
+        return None
+
+    async def get_model_switch_context(self) -> dict:
+        """读取当前 workflow 加载器及 ComfyUI 对应节点公开的可选模型。"""
+        try:
+            workflow = self._load_workflow()
+        except Exception as exc:
+            return {"error": f"读取工作流失败：{exc}", "loaders": []}
+        raw_loaders = []
+        for node_id, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            spec = self._model_loader_spec(node)
+            if not spec:
+                continue
+            input_key, model_type = spec
+            inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+            current = str(inputs.get(input_key, "") or "")
+            # workflow 名称是选择兼容家族的主证据；模型名称仅作回退，避免
+            # 当前 checkpoint 偶然带有别的标签时把整个 workflow 候选列表带偏。
+            family = self._model_family(self.wf_filename)
+            if family == "unknown":
+                family = self._model_family(current)
+            raw_loaders.append({
+                "node_id": str(node_id), "class_type": node.get("class_type"),
+                "title": str((node.get("_meta") or {}).get("title") or f"{model_type}加载器"),
+                "model_type": model_type, "input_key": input_key,
+                "current": current, "family": family or "unknown",
+            })
+        def _sort_key(item):
+            value = item["node_id"]
+            return (0, int(value)) if value.isdigit() else (1, value)
+        raw_loaders.sort(key=_sort_key)
+        if not raw_loaders:
+            return {"error": "当前工作流没有受支持的 UNet/Checkpoint 加载器节点", "loaders": []}
+
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            for loader in raw_loaders:
+                url = f"{self.url}/object_info/{loader['class_type']}"
+                try:
+                    async with session.get(url) as response:
+                        if response.status != 200:
+                            loader["error"] = f"ComfyUI 返回 HTTP {response.status}"
+                            loader["options"] = []
+                            continue
+                        info = await response.json(content_type=None)
+                    node_info = info.get(loader["class_type"], info) if isinstance(info, dict) else {}
+                    inputs = node_info.get("input", {}) if isinstance(node_info, dict) else {}
+                    fields = {}
+                    for section in ("required", "optional"):
+                        value = inputs.get(section, {}) if isinstance(inputs, dict) else {}
+                        if isinstance(value, dict):
+                            fields.update(value)
+                    field_value = fields.get(loader["input_key"])
+                    choices = field_value[0] if isinstance(field_value, (list, tuple)) and field_value else []
+                    options = [str(value) for value in choices if isinstance(value, str)] if isinstance(choices, (list, tuple)) else []
+                    current = loader["current"]
+                    if current and current not in options:
+                        options.insert(0, current)
+                    family = loader["family"]
+                    if family == "unknown":
+                        filtered = list(options)
+                    else:
+                        filtered = [name for name in options if self._model_family(name) == family]
+                        # Keep an unclassified current selection visible as a selectable fallback.
+                        if current and current not in filtered and self._model_family(current) == "unknown":
+                            filtered.insert(0, current)
+                    loader["options"] = filtered
+                    loader["all_options_count"] = len(options)
+                    loader["filtered"] = family != "unknown"
+                    loader["unknown_count"] = sum(1 for name in options if self._model_family(name) == "unknown")
+                except Exception as exc:
+                    loader["error"] = f"读取模型列表失败：{exc}"
+                    loader["options"] = []
+        return {"workflow": self.wf_filename, "loaders": raw_loaders}
+
+    async def set_workflow_model(self, loader_node_id: str, model_name: str) -> tuple[bool, str]:
+        """校验 ComfyUI 现有模型选项后，备份并更新当前 workflow 的单个加载器。"""
+        context = await self.get_model_switch_context()
+        loader = next((item for item in context.get("loaders", []) if item["node_id"] == str(loader_node_id)), None)
+        if not loader:
+            return False, "找不到指定的模型加载器节点"
+        if model_name not in loader.get("options", []):
+            return False, "该模型不在当前工作流的兼容候选列表中；请重新查看 /comfy_model list"
+        temporary = None
+        try:
+            workflow_root = self.workflow_dir.resolve(strict=True)
+            workflow_path = self.workflow_path.resolve(strict=True)
+            if not workflow_path.is_relative_to(workflow_root) or workflow_path.suffix.casefold() != ".json":
+                return False, "当前工作流路径不在工作流目录内，已阻止写入"
+            workflow = self._load_workflow()
+            node = workflow.get(str(loader_node_id))
+            if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+                return False, "加载器节点结构已变化，请重新查看模型列表"
+            node["inputs"][loader["input_key"]] = model_name
+            backup_dir = workflow_root / "workflow_backups"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
+            backup = backup_dir / f"{workflow_path.stem}.model-switch-{stamp}-{uuid.uuid4().hex[:8]}.json"
+            import shutil
+            shutil.copy2(workflow_path, backup)
+            temporary = workflow_path.with_name(f".{workflow_path.name}.{uuid.uuid4().hex}.tmp")
+            with open(temporary, "w", encoding="utf-8") as stream:
+                json.dump(workflow, stream, ensure_ascii=False, indent=2)
+                stream.write("\n")
+            os.replace(temporary, workflow_path)
+            self._clear_lora_caches()
+            return True, f"已切换 {loader['model_type']} 节点 {loader['node_id']} 为 {model_name}；原工作流备份：{backup.name}"
+        except Exception as exc:
+            return False, f"保存模型选择失败：{exc}"
+        finally:
+            if temporary is not None and temporary.exists():
+                temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _parse_lora_scan_roots(value) -> list:

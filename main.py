@@ -49,7 +49,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "2.9.7",
+    "2.9.8",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -2082,6 +2082,7 @@ class ComfyUIPlugin(Star):
                 "【管理员指令】 👑",
                 "  /comfy_ls              列出所有工作流",
                 "  /comfy_use <序号>      切换工作流",
+                "  /comfy_model list     列出兼容模型；用数字序号切换",
                 "  /comfy_save            导入新工作流",
                 "  /comfy_add             步数覆盖（按节点ID）",
                 "  /comfy_lock on|off     切换全局锁定",
@@ -2624,6 +2625,73 @@ class ComfyUIPlugin(Star):
         status = "✅" if exists else "⚠️"
         logger.info(f"[ComfyUI] 管理员 {user_id} 切换工作流: {filename}")
         yield event.plain_result(f"{status} {msg}")
+
+    @filter.command("comfy_model")
+    async def cmd_comfy_model(self, event: AstrMessageEvent):
+        """按当前工作流的加载器类型列出并切换 UNet/Checkpoint 模型。"""
+        user_id = str(event.get_sender_id())
+        if user_id not in self.admin_user_ids:
+            yield event.plain_result("🚫 权限不足，仅管理员可查看或切换模型")
+            return
+        if not self.api:
+            yield event.plain_result("❌ ComfyUI API 未初始化")
+            return
+
+        args = event.message_str.split()
+        user_args = args[1:]
+        show_list = not user_args or user_args[0].casefold() in ("list", "ls", "列表")
+
+        context = await self.api.get_model_switch_context()
+        loaders = context.get("loaders", [])
+        if not loaders:
+            yield event.plain_result(context.get("error", "当前工作流没有可用的模型加载器"))
+            return
+        if not show_list:
+            try:
+                if len(loaders) == 1 and len(user_args) == 1:
+                    loader_index, model_index = 1, int(user_args[0])
+                elif len(loaders) > 1 and len(user_args) == 2:
+                    loader_index, model_index = int(user_args[0]), int(user_args[1])
+                else:
+                    raise ValueError("usage")
+            except ValueError:
+                yield event.plain_result("❌ 单加载器：/comfy_model <模型序号>；多加载器：/comfy_model <加载器序号> <模型序号>")
+                return
+            if not (1 <= loader_index <= len(loaders)):
+                yield event.plain_result(f"❌ 加载器序号应为 1 到 {len(loaders)}")
+                return
+            loader = loaders[loader_index - 1]
+            options = loader.get("options", [])
+            if not (1 <= model_index <= len(options)):
+                yield event.plain_result(f"❌ 模型序号应为 1 到 {len(options)}；请先用 /comfy_model list 查看")
+                return
+            ok, message = await self.api.set_workflow_model(loader["node_id"], options[model_index - 1])
+            if ok:
+                logger.info(f"[ComfyUI] 管理员 {user_id} 切换模型：workflow={context.get('workflow')} node={loader['node_id']} model={options[model_index - 1]}")
+            yield event.plain_result(("✅ " if ok else "❌ ") + message)
+            return
+
+        lines = [f"🧩 当前工作流：{context.get('workflow', self.api.wf_filename)}"]
+        lines.append("家族类型由工作流/模型名称标记推断；未知类型会展示完整候选，仍以 ComfyUI 实际兼容性为准。")
+        for loader_index, loader in enumerate(loaders, 1):
+            title = loader.get("title") or f"{loader.get('model_type')}加载器"
+            family = loader.get("family", "unknown")
+            lines.append(f"\n{loader_index}. {title}（节点 {loader['node_id']}，{loader['model_type']}，类型 {family}）")
+            if loader.get("current") and loader['current'] not in loader.get("options", []):
+                lines.append(f"   当前模型（不在兼容候选内）：{loader['current']}")
+            if loader.get("error"):
+                lines.append(f"   ⚠️ {loader['error']}")
+                continue
+            if loader.get("filtered") and loader.get("unknown_count"):
+                lines.append(f"   注：隐藏 {loader['unknown_count']} 个无法从名称识别类型的候选。")
+            for model_index, model_name in enumerate(loader.get("options", []), 1):
+                current = " ← 当前" if model_name == loader.get("current") else ""
+                lines.append(f"   {model_index}. {model_name}{current}")
+        if len(loaders) == 1:
+            lines.append("\n切换：/comfy_model <模型序号>")
+        else:
+            lines.append("\n切换：/comfy_model <加载器序号> <模型序号>")
+        yield event.plain_result("\n".join(lines))
 
     @filter.command("comfy_redraw", aliases=["图生图", "comfy_img2img"])
     async def cmd_comfy_redraw(self, event: AstrMessageEvent):
