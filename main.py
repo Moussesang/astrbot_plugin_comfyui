@@ -55,7 +55,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "3.0.0",
+    "3.0.1",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -1897,14 +1897,14 @@ class ComfyUIPlugin(Star):
             return {"status": "error", "message": "ComfyUI API 未初始化"}
         strength_min = float(getattr(api, "lora_strength_min", 0.0))
         strength_max = float(getattr(api, "lora_strength_max", 1.5))
-        if not self.lora_control_enabled:
-            return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": False, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": []}}
         try:
+            # Catalog discovery is independent of the legacy LLM tag-control toggle;
+            # the WebUI exposes explicit, one-generation selections.
             context = await asyncio.to_thread(api.get_lora_runtime_context)
         except Exception as exc:
             return {"status": "error", "message": f"读取 LoRA 列表失败：{exc}"}
         if not context.get("supported"):
-            return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": True, "supported": False, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": []}}
+            return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": bool(self.lora_control_enabled), "supported": False, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": []}}
         catalog = []
         for name, item in (context.get("catalog") or {}).items():
             catalog.append({
@@ -1917,7 +1917,7 @@ class ComfyUIPlugin(Star):
                 "trigger_options": [str(x) for x in item.get("trigger_options", []) if str(x).strip()],
                 "tags": [str(x) for x in item.get("tags", []) if str(x).strip()],
             })
-        return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": True, "supported": True, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": catalog}}
+        return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": bool(self.lora_control_enabled), "supported": True, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": catalog}}
 
     async def page_generate(self):
         body = await self._page_body()
@@ -1957,10 +1957,7 @@ class ComfyUIPlugin(Star):
         max_loras = max(0, int(getattr(api, "max_lora_count", 4) or 0))
         if len(raw_loras) > max_loras:
             return {"status": "error", "message": f"最多选择 {max_loras} 个 LoRA"}
-        if (raw_loras or clear_defaults) and not self.lora_control_enabled:
-            return {"status": "error", "message": "LoRA 控制当前未启用"}
-
-        if self.lora_control_enabled:
+        if self.lora_control_enabled or raw_loras or clear_defaults:
             context = await asyncio.to_thread(api.get_lora_runtime_context)
         else:
             context = {"supported": False, "catalog": {}}
@@ -2011,7 +2008,7 @@ class ComfyUIPlugin(Star):
         if (raw_loras or clear_defaults) and not context.get("supported"):
             return {"status": "error", "message": "当前工作流没有可应用 LoRA 的加载器"}
         # WebUI selection is an exact one-generation snapshot: always clear workflow defaults first.
-        if self.lora_control_enabled and context.get("supported"):
+        if context.get("supported"):
             selections.insert(0, {"name": "!clear_defaults", "control": "clear_defaults"})
 
         try:
@@ -2046,7 +2043,10 @@ class ComfyUIPlugin(Star):
         task.update(status="generating", message="正在生成…")
         try:
             rendered_prompt = self._sanitize_positive_prompt(prompt)
-            img_data, error = await self.api.generate(rendered_prompt, lora_selections=selections, img_width=width, img_height=height)
+            img_data, error = await self.api.generate(
+                rendered_prompt, lora_selections=selections, img_width=width, img_height=height,
+                apply_lora_selections=True,
+            )
             if not img_data:
                 task.update(status="failed", message=f"生成失败：{error}")
                 return

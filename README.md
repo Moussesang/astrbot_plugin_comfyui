@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 让 LLM 当你的分镜导演**
 
-`v3.0.0` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v3.0.1` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -393,6 +393,11 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 ---
 
 ## 十、更新日志
+
+### v3.0.1
+
+- **LoRA 候选检测修复**：WebUI 直接读取当前工作流 LoRA loader 中的候选项，不再受 legacy LLM LoRA 开关影响；工作流内已有 8 个 LoRA 时，关闭 LLM 标签控制也会显示候选。
+- **单次生成 LoRA 生效**：Dashboard 为本次生成显式开启 LoRA 应用；LoRA 选择、权重与触发词只作用于该次生成，并通过工作流副本提交，不改变保存的工作流或 LLM 标签控制设置。
 
 ### v3.0.0
 
