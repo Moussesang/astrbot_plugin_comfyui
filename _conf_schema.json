@@ -242,7 +242,7 @@
       },
       "img2img_denoise": {
         "title": "图生图默认重绘力度",
-        "description": "WebUI 图生图页的默认 denoise 百分比（5~95），页面里可以临时改",
+        "description": "WebUI 图生图页的默认 denoise 百分比（0~100），页面里可以临时改；0 表示不重绘、100 表示完全重画",
         "type": "int",
         "default": 55
       },

@@ -6,6 +6,7 @@ import traceback
 import json
 import shutil
 import asyncio
+import threading
 import copy
 import math
 import io
@@ -133,6 +134,8 @@ class ComfyUIPlugin(Star):
         self._page_lock = asyncio.Lock()
         self._page_generation_tasks = {}
         self._page_generation_cooldowns = {}
+        # 任务取消信号：task_id -> threading.Event（ComfyUI 轮询循环里同步检查）
+        self._page_generation_cancels = {}
 
         
         # ====== 4. 更新 UI 配置 ======
@@ -1605,6 +1608,7 @@ class ComfyUIPlugin(Star):
             ("page/tag-reverse", self.page_tag_reverse, ["POST"], "ComfyUI 图片反推 tag"),
             ("page/img2img", self.page_img2img, ["POST"], "ComfyUI WebUI 图生图"),
             ("page/tag-reverse-info", self.page_tag_reverse_info, ["GET"], "ComfyUI 反推工作流信息"),
+            ("page/cancel", self.page_cancel, ["POST"], "ComfyUI 停止正在执行的任务"),
         )
         plugin_name = getattr(self, "plugin_name", None) or "astrbot_plugin_comfyui"
         for endpoint, handler, methods, description in routes:
@@ -2088,8 +2092,33 @@ class ComfyUIPlugin(Star):
         task_id = uuid.uuid4().hex
         self._page_generation_cooldowns[identity] = time.time()
         self._page_generation_tasks[task_id] = {"owner": identity, "status": "queued", "created_at": time.time(), "message": "已加入生成队列"}
+        self._page_generation_cancels[task_id] = threading.Event()
         asyncio.create_task(self._run_page_generation(task_id, identity, prompt, selections, width, height))
         return {"status": "ok", "data": {"task_id": task_id, "status": "queued", "message": "已加入生成队列"}}
+
+    async def page_cancel(self):
+        """停止 WebUI 上正在执行或排队的任务。"""
+        body = await self._page_body()
+        identity = self._plugin_page_identity()
+        if not identity:
+            return {"status": "error", "message": "未能确认当前 Dashboard 用户"}
+        task_id = str(body.get("task_id", "")).strip()
+        task = self._page_generation_tasks.get(task_id)
+        if not task or task.get("owner") != identity:
+            return {"status": "error", "message": "找不到该任务"}
+        if task.get("status") in ("completed", "failed", "canceled"):
+            return {"status": "ok", "data": {"task_id": task_id, "status": task.get("status"), "message": "任务已结束"}}
+        event = self._page_generation_cancels.get(task_id)
+        if event is not None:
+            event.set()
+        task["cancel_requested"] = True
+        task.update(status="canceling", message="正在停止…")
+        logger.info(f"[ComfyUI] 收到停止请求 task={task_id} kind={task.get('kind') or 'txt2img'}")
+        return {"status": "ok", "data": {"task_id": task_id, "status": "canceling", "message": "正在停止…"}}
+
+    def _task_canceled(self, task) -> bool:
+        """任务是否已被请求停止。"""
+        return bool(task.get("cancel_requested")) or task.get("status") == "canceled"
 
     async def page_generation_status(self):
         params = await self._page_params()
@@ -2105,13 +2134,17 @@ class ComfyUIPlugin(Star):
         if not task:
             return
         task.update(status="generating", message="正在生成…")
+        cancel_event = self._page_generation_cancels.get(task_id)
         try:
             rendered_prompt = self._sanitize_positive_prompt(prompt)
             img_data, error, generation_metadata = await self.api.generate(
                 rendered_prompt, lora_selections=selections, img_width=width, img_height=height,
-                apply_lora_selections=True, return_metadata=True,
+                apply_lora_selections=True, return_metadata=True, cancel_event=cancel_event,
             )
             if not img_data:
+                if self._task_canceled(task):
+                    task.update(status="canceled", message="已停止本次生成")
+                    return
                 task.update(status="failed", message=f"生成失败：{error}")
                 return
             filename = f"{uuid.uuid4()}.png"
@@ -2141,6 +2174,7 @@ class ComfyUIPlugin(Star):
             task.update(status="failed", message=f"生成失败：{str(exc)[:180]}")
         finally:
             finished_at = time.time()
+            self._page_generation_cancels.pop(task_id, None)
             task["finished_at"] = finished_at
             for old_id, old in list(self._page_generation_tasks.items()):
                 if old_id != task_id and finished_at - float(old.get("created_at", finished_at)) > 3600:
@@ -2414,6 +2448,7 @@ class ComfyUIPlugin(Star):
             "owner": identity, "kind": "tag_reverse", "status": "queued",
             "created_at": time.time(), "message": "已加入反推队列",
         }
+        self._page_generation_cancels[task_id] = threading.Event()
         asyncio.create_task(
             self._run_page_tag_reverse(task_id, identity, source_path, workflow_file, api_query)
         )
@@ -2424,11 +2459,16 @@ class ComfyUIPlugin(Star):
         if not task:
             return
         task.update(status="running", message="正在反推…")
+        cancel_event = self._page_generation_cancels.get(task_id)
         try:
             payload, error = await self.api.generate_tag_reverse(
-                str(source_path), workflow_file=workflow_file, enable_api_query=api_query
+                str(source_path), workflow_file=workflow_file, enable_api_query=api_query,
+                cancel_event=cancel_event,
             )
             if error or not payload:
+                if self._task_canceled(task):
+                    task.update(status="canceled", message="已停止本次反推")
+                    return
                 task.update(status="failed", message=f"反推失败：{error}")
                 return
             task.update(
@@ -2446,6 +2486,7 @@ class ComfyUIPlugin(Star):
             task.update(status="failed", message=f"反推失败：{str(exc)[:180]}")
         finally:
             finished_at = time.time()
+            self._page_generation_cancels.pop(task_id, None)
             task["finished_at"] = finished_at
             try:
                 if source_path and self._page_is_temp_image(source_path):
@@ -2469,14 +2510,13 @@ class ComfyUIPlugin(Star):
             return {"status": "error", "message": "ComfyUI API 未初始化"}
 
         prompt = body.get("prompt")
-        if not isinstance(prompt, str) or not prompt.strip():
-            return {"status": "error", "message": "请先填写提示词"}
+        if not isinstance(prompt, str):
+            prompt = ""
         if len(prompt) > 4000:
             return {"status": "error", "message": "提示词最多 4000 字符"}
         prompt = self._strip_prompt_residue(prompt.strip())
         prompt = re.sub(r"<think[^>]*>.*?</think>", "", prompt, flags=re.S | re.I).strip()
-        if not prompt:
-            return {"status": "error", "message": "提示词为空"}
+        # 图生图的描述允许留空：留空时沿用工作流自带的提示词，只按重绘力度改造原图。
 
         sensitive = self._find_sensitive_words(prompt, policy=self.default_private_policy)
         is_admin = identity in self.admin_user_ids
@@ -2489,8 +2529,9 @@ class ComfyUIPlugin(Star):
             return {"status": "error", "message": "重绘力度必须是数字"}
         if denoise > 1.0:
             denoise = denoise / 100.0
-        if not (0.05 <= denoise <= 0.95):
-            return {"status": "error", "message": "重绘力度范围 5%..95%"}
+        if not (0.0 <= denoise <= 1.0):
+            return {"status": "error", "message": "重绘力度范围 0%..100%"}
+        # 0 = 不重绘，直接用所选模型按提示词重新生成；1 = 完全重画，不使用原图细节。
 
         try:
             width = body.get("width")
@@ -2547,6 +2588,7 @@ class ComfyUIPlugin(Star):
             "workflow": workflow_file or getattr(api, "wf_filename", ""),
             "model": (model_override or {}).get("model_name", ""),
         }
+        self._page_generation_cancels[task_id] = threading.Event()
         asyncio.create_task(
             self._run_page_img2img(
                 task_id, identity, prompt, denoise, source_path, selections, width, height,
@@ -2582,6 +2624,7 @@ class ComfyUIPlugin(Star):
         if not task:
             return
         task.update(status="generating", message="正在重绘…")
+        cancel_event = self._page_generation_cancels.get(task_id)
         try:
             rendered_prompt = self._sanitize_positive_prompt(prompt)
             img_data, error, generation_metadata = await self.api.generate_img2img(
@@ -2589,8 +2632,13 @@ class ComfyUIPlugin(Star):
                 lora_selections=selections, return_metadata=True,
                 workflow_file=workflow_file or None,
                 model_override=model_override,
+                cancel_event=cancel_event,
+                width=width, height=height,
             )
             if not img_data:
+                if self._task_canceled(task):
+                    task.update(status="canceled", message="已停止本次重绘")
+                    return
                 task.update(status="failed", message=f"图生图失败：{error}")
                 return
             filename = f"{uuid.uuid4()}.png"
@@ -2630,6 +2678,7 @@ class ComfyUIPlugin(Star):
             task.update(status="failed", message=f"图生图失败：{str(exc)[:180]}")
         finally:
             finished_at = time.time()
+            self._page_generation_cancels.pop(task_id, None)
             task["finished_at"] = finished_at
             try:
                 if source_path and self._page_is_temp_image(source_path):
@@ -3445,17 +3494,18 @@ class ComfyUIPlugin(Star):
                 "❌ 没有检测到图片\n"
                 "用法：**同一条消息**里发送 图片 + /comfy_redraw [重绘力度0~1] [画面描述]，"
                 "或**引用**一张图再发指令\n"
-                "示例：/comfy_redraw 0.6 冬季服装，雪景（描述可省略，力度默认 0.55）"
+                "示例：/comfy_redraw 0.6 冬季服装，雪景（描述可省略，力度默认 0.55；"
+                "0 = 不重绘直接按描述生成，1 = 完全重画）"
             )
             return
 
         raw = (event.message_str or "").strip()
         tokens = raw.split()
         denoise = 0.55
-        if tokens and re.fullmatch(r"0?\.[0-9]+|1\.0*|0", tokens[0]):
+        if tokens and re.fullmatch(r"0*\.[0-9]+|1\.0*|[01]", tokens[0]):
             try:
                 val = float(tokens[0])
-                if 0.05 <= val <= 0.95:
+                if 0.0 <= val <= 1.0:
                     denoise = val
                     tokens = tokens[1:]
             except ValueError:

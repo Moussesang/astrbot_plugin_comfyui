@@ -218,7 +218,7 @@ class ComfyUI:
             self.tag_reverse_default_denoise = 55.0
         if self.tag_reverse_default_denoise > 1.0:
             self.tag_reverse_default_denoise = self.tag_reverse_default_denoise / 100.0
-        self.tag_reverse_default_denoise = min(0.95, max(0.05, self.tag_reverse_default_denoise))
+        self.tag_reverse_default_denoise = min(1.0, max(0.0, self.tag_reverse_default_denoise))
         try:
             self.tag_reverse_timeout = max(30, int(tag_conf.get("timeout_seconds", 600) or 600))
         except (TypeError, ValueError):
@@ -230,6 +230,8 @@ class ComfyUI:
         self._lora_scan_cache = None
         self._lora_scan_cache_key = None
         self._lora_scan_cache_at = 0.0
+        # 空潜空间候选类是否存在于当前 ComfyUI：按类别名缓存，避免重复探测。
+        self._latent_class_cache = {}
 
         logger.info(
             f"[ComfyUI API] loaded | workflow_dir: {self.workflow_dir} | workflow: {self.wf_filename}"
@@ -2065,7 +2067,7 @@ class ComfyUI:
             "inputs": {"pixels": [load_id, 0], "vae": [vae_id, 0]},
         }
         try:
-            denoise_val = max(0.05, min(0.95, float(denoise)))
+            denoise_val = max(0.0, min(1.0, float(denoise)))
         except (TypeError, ValueError):
             denoise_val = 0.55
         for sid in sampler_ids:
@@ -2101,6 +2103,248 @@ class ComfyUI:
         except Exception as e:
             return None, f"上传图片报错: {e}"
 
+    # 各产品线默认的空潜空间节点类名，按优先级排列；探测不到就取第一个。
+    _LATENT_CLASS_TABLE = {
+        "sd15": ("EmptyLatentImage",),
+        "sdxl": ("EmptyLatentImage",),
+        "anime": ("EmptyLatentImage", "EmptySD3LatentImage"),
+        "anima": ("EmptyLatentImage", "EmptySD3LatentImage"),
+        "moss": ("EmptyFlux2LatentImage", "EmptySD3LatentImage", "EmptyLatentImage"),
+    }
+    _LATENT_CLASS_FALLBACK = ("EmptySD3LatentImage", "EmptyLatentImage", "EmptyFlux2LatentImage")
+
+    def _sampler_node_ids(self, workflow):
+        """能挂潜空间的采样节点 id（KSampler / KSamplerAdvanced）。"""
+        ids = []
+        for nid, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            class_type = str(node.get("class_type", ""))
+            inputs = node.get("inputs")
+            if isinstance(inputs, dict) and class_type in ("KSampler", "KSamplerAdvanced") and "latent_image" in inputs:
+                ids.append(str(nid))
+        return ids
+
+    @staticmethod
+    def _empty_latent_node_ids(workflow):
+        ids = []
+        for nid, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            class_type = str(node.get("class_type") or "")
+            if "Empty" in class_type and "Latent" in class_type:
+                ids.append(str(nid))
+        return ids
+
+    def _latent_size(self, workflow, width=None, height=None, image_path=None):
+        """0% 生成用的宽高：显式参数 → 原图尺寸 → 工作流像素量取方形 → 1024。"""
+        def _align(value):
+            return max(256, int(round(float(value) / 8.0)) * 8)
+
+        if width and height:
+            return _align(width), _align(height)
+        if image_path:
+            try:
+                from PIL import Image as PILImage
+
+                with PILImage.open(image_path) as im:
+                    w, h = im.size
+                    if w and h:
+                        return _align(w), _align(h)
+            except Exception as exc:
+                logger.debug(f"[ComfyUI] 0% 力度读取原图尺寸失败，改用工作流默认值: {exc}")
+        target_px = self._img2img_target_pixels(workflow)
+        if target_px:
+            side = _align(max(256.0, float(target_px) ** 0.5))
+            return side, side
+        return 1024, 1024
+
+    async def _latent_class_available(self, session, class_type):
+        """探测 ComfyUI 是否有该节点类；网络异常返回 None（按乐观处理）。"""
+        cached = self._latent_class_cache.get(class_type)
+        if cached is not None:
+            return cached
+        try:
+            async with session.get(f"{self.url}/object_info/{class_type}") as resp:
+                if resp.status != 200:
+                    self._latent_class_cache[class_type] = False
+                    return False
+                data = await resp.json()
+                ok = isinstance(data, dict) and bool(data.get(class_type))
+                self._latent_class_cache[class_type] = ok
+                return ok
+        except Exception as exc:
+            logger.warning(f"[ComfyUI] 探测节点类 {class_type} 失败，按可用处理: {exc}")
+            return None
+
+    # 16 通道潜空间的模型特征：qwen-image / flux / sd3 / krea 系列都用它。
+    _LATENT16_MARKERS = re.compile(
+        r"qwen|flux|sd3|krea|hidream|chroma|lumina|kolors|seedream|wan|hunyuan", re.I
+    )
+    _LATENT4_MARKERS = re.compile(r"sd15|sd1[._-]?5|sdxl|sd[._-]?xl|anything|pony|illustrious|noobai", re.I)
+
+    def _workflow_latent_candidates(self, workflow):
+        """按工作流里实际加载的 VAE / UNet 名称判断潜空间格式。
+
+        工作流文件名常带画风词（Anything、Anime），不足以判断通道数；模型与 VAE
+        的路径才是可靠线索。返回候选类名元组，判断不出时返回 None。
+        """
+        clues = []
+        for node in workflow.values():
+            if not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            for key in ("vae_name", "unet_name", "ckpt_name", "model_name"):
+                value = inputs.get(key)
+                if isinstance(value, str) and value:
+                    clues.append(value)
+        text = " ".join(clues)
+        if not text:
+            return None
+        if "moss" in text.casefold() or "flux2" in text.casefold():
+            return ("EmptyFlux2LatentImage", "EmptySD3LatentImage", "EmptyLatentImage")
+        if self._LATENT16_MARKERS.search(text):
+            return ("EmptySD3LatentImage", "EmptyFlux2LatentImage", "EmptyLatentImage")
+        if self._LATENT4_MARKERS.search(text):
+            return ("EmptyLatentImage", "EmptySD3LatentImage")
+        return None
+
+    async def _pick_latent_class(self, workflow=None, workflow_file: str = None):
+        candidates = None
+        if isinstance(workflow, dict):
+            candidates = self._workflow_latent_candidates(workflow)
+        if not candidates:
+            family = self._model_family(self._workflow_label(workflow_file))
+            candidates = self._LATENT_CLASS_TABLE.get(family) or self._LATENT_CLASS_FALLBACK
+        try:
+            async with aiohttp.ClientSession() as session:
+                for class_type in candidates:
+                    ok = await self._latent_class_available(session, class_type)
+                    if ok is None:
+                        return class_type
+                    if ok:
+                        return class_type
+        except Exception as exc:
+            logger.warning(f"[ComfyUI] 选择空潜空间节点类失败，用默认值: {exc}")
+        return candidates[0]
+
+    def _img2img_sampler_ids(self, workflow):
+        """图生图的采样阶段：潜空间来自图像编码（VAEEncode 之类）的采样节点。
+
+        原生图生图工作流常有两级采样——先按原图重绘、再细化；只有第一级是图生图
+        语义，第二级的潜空间来自上一级或编辑模型，改它会把中间结果丢掉。
+        找不到图像编码来源时退回全部采样节点。
+        """
+        sampler_ids = self._sampler_node_ids(workflow)
+        encoders = [sid for sid in sampler_ids
+                    if self._latent_source_class(workflow, sid) and "Encode" in self._latent_source_class(workflow, sid)]
+        return encoders or sampler_ids
+
+    @staticmethod
+    def _latent_source_class(workflow, sampler_id):
+        node = workflow.get(str(sampler_id)) or {}
+        inputs = node.get("inputs") if isinstance(node, dict) else None
+        link = inputs.get("latent_image") if isinstance(inputs, dict) else None
+        if not (isinstance(link, list) and len(link) == 2):
+            return ""
+        source = workflow.get(str(link[0])) or {}
+        return str(source.get("class_type") or "") if isinstance(source, dict) else ""
+
+    def _apply_native_denoise(self, workflow, denoise):
+        """原生图生图工作流：把重绘力度写进图生图采样阶段的 denoise。"""
+        try:
+            value = max(0.0, min(1.0, float(denoise)))
+        except (TypeError, ValueError):
+            return 0
+        count = 0
+        for sid in self._img2img_sampler_ids(workflow):
+            inputs = workflow[sid].get("inputs")
+            if isinstance(inputs, dict) and "denoise" in inputs:
+                inputs["denoise"] = value
+                count += 1
+        return count
+
+    def _inject_native_prompt(self, workflow, prompt):
+        """原生图生图工作流：把用户描述写进编辑指令节点，而不是静默丢弃。
+
+        只认同时带图像输入（image / image1 / pixels）与文本输入
+        （prompt / text / text_positive）的节点，避免误改采样器或解码器。
+        """
+        text = str(prompt or "").strip()
+        if not text:
+            return ""
+        for nid, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            class_type = str(node.get("class_type") or "")
+            if class_type in ("KSampler", "KSamplerAdvanced", "CLIPTextEncode", "VAEDecode", "VAEEncode"):
+                continue
+            has_image = any(key in inputs for key in ("image", "image1", "images", "pixels", "latent_image"))
+            if not has_image:
+                continue
+            for key in ("prompt", "text", "text_positive"):
+                if isinstance(inputs.get(key), str):
+                    inputs[key] = text
+                    logger.info(f"[ComfyUI] 原生图生图：描述写入节点 {nid}.{key}（{class_type}）")
+                    return str(nid)
+        return ""
+
+    async def _ensure_txt2img_latent(self, workflow, workflow_file: str = None, width=None, height=None,
+                                     image_path=None):
+        """0% 力度（不重绘）时让采样器改为从空潜空间生成。
+
+        通用工作流的采样器本来就接在空潜空间上，原样返回；原生图生图工作流
+        （自带 LoadImage + VAEEncode，如 K2 图生三次元）没有空潜空间，这里补
+        一个 ``Empty*Latent*`` 节点并把采样器指过去，``denoise`` 归 1.0。
+        返回 (潜空间节点 id, 错误信息)。
+        """
+        sampler_ids = self._sampler_node_ids(workflow)
+        if not sampler_ids:
+            return None, "当前工作流没有 KSampler/KSamplerAdvanced 采样节点，无法按 0% 力度（不重绘）生成"
+        empties = self._empty_latent_node_ids(workflow)
+
+        def _latent_source(sid):
+            link = workflow[sid]["inputs"].get("latent_image")
+            if isinstance(link, list) and len(link) == 2:
+                return str(link[0]), workflow.get(str(link[0])) or {}
+            return "", {}
+
+        # 只有「潜空间来自图像编码」的采样器才是图生图的采样阶段，需要改成从空
+        # 潜空间起步；后续细化阶段（潜空间来自上一级采样或编辑模型的输出）保持
+        # 原样，否则会把已经画好的中间结果又丢掉。
+        targets = [sid for sid in sampler_ids
+                   if _latent_source(sid)[0] not in empties
+                   and "Encode" in str(_latent_source(sid)[1].get("class_type") or "")]
+        if not targets:
+            targets = [sid for sid in sampler_ids if _latent_source(sid)[0] not in empties]
+        if not targets:
+            # 采样器本来就接在空潜空间上，0% 与文生图等价，无需改造。
+            return (empties[0] if empties else None), None
+
+        latent_id = empties[0] if empties else None
+        if latent_id is None:
+            class_type = await self._pick_latent_class(workflow, workflow_file)
+            w, h = self._latent_size(workflow, width, height, image_path)
+            latent_id = "comfybot_empty_latent"
+            while latent_id in workflow:
+                latent_id += "x"
+            workflow[latent_id] = {
+                "class_type": class_type,
+                "inputs": {"width": w, "height": h, "batch_size": 1},
+            }
+            logger.info(f"[ComfyUI] 0% 力度补空潜空间节点 {latent_id} ({class_type}) {w}x{h}")
+        for sid in targets:
+            inputs = workflow[sid]["inputs"]
+            inputs["latent_image"] = [latent_id, 0]
+            if "denoise" in inputs:
+                inputs["denoise"] = 1.0
+        return latent_id, None
+
     async def generate_img2img(
         self,
         prompt,
@@ -2110,6 +2354,9 @@ class ComfyUI:
         return_metadata=False,
         workflow_file: str = None,
         model_override: dict = None,
+        cancel_event=None,
+        width: int = None,
+        height: int = None,
     ):
         """Generate with an input image and optionally return model metadata.
 
@@ -2117,6 +2364,8 @@ class ComfyUI:
         WebUI 图生图页可以传自己的文件名，不影响文生图正在用的工作流。
         ``model_override`` 形如 {"node_id": "2", "model_name": "x.safetensors"}，
         只改本次提交用的工作流副本，不写回文件。
+        ``denoise`` 支持 0.0~1.0 全区间：0 表示不重绘（跳过原图与 VAEEncode，
+        按文生图用所选模型生成），1 表示完全重画（原图细节不保留）。
         """
         metadata = {"models": []}
         resolved_wf = None
@@ -2140,52 +2389,106 @@ class ComfyUI:
                 return _result(None, str(exc))
             metadata["model_override"] = dict(model_override)
 
+        denoise_value = 0.55
+        try:
+            denoise_value = float(denoise)
+        except (TypeError, ValueError):
+            denoise_value = 0.55
         native_image_id = self._find_native_image_node(workflow)
         effective_output_id = self.output_id
-        upload_src, upscale_tmp = image_path, None
-        if not native_image_id:
-            upload_src, upscale_tmp = self._prepare_img2img_input(image_path, workflow)
-        try:
-            up_name, err = await self.upload_image(upload_src)
-            if not up_name:
-                return _result(None, err)
-        finally:
-            if upscale_tmp:
-                try:
-                    os.remove(upscale_tmp)
-                except OSError:
-                    pass
-        if native_image_id:
-            # 原生图生图工作流（自带 LoadImage，如 K2 图生三次元）：只把图片填进
-            # 工作流自带的输入节点，保留其自带提示词与潜空间链路。
-            node_inputs = workflow[native_image_id].setdefault("inputs", {})
-            node_inputs["image"] = up_name
-            if str(prompt or "").strip():
-                logger.info(f"[ComfyUI] 原生图生图工作流，忽略用户描述: {(prompt or '')[:60]}")
-            logger.info(f"[ComfyUI] img2img: 原生模式，图片填入 LoadImage 节点 {native_image_id}")
-            _, _, effective_output_id = self._inject_params(
-                workflow, None, None, write_prompt=False, workflow_file=workflow_file
-            )
-        else:
+        if denoise_value <= 0:
+            # 0% 力度 = 不重绘：采样器改用空潜空间从零生成。原生图生图工作流
+            # （自带 LoadImage，如 K2 图生三次元）的原图仍在条件链路上，所以照旧
+            # 上传并把图填进它自己的 LoadImage 节点，只是不再编码成采样潜空间。
             resolved_loras = (
                 self.resolve_lora_selections(lora_selections, workflow_file) if self.lora_control_enabled else []
             )
-            prompt, injected_hints = self._inject_selected_lora_prompt_hints(str(prompt or ""), resolved_loras)
-            if injected_hints:
-                logger.info(f"[ComfyUI] injected LoRA prompt hints: {', '.join(injected_hints)}")
+            if native_image_id:
+                up_name, err = await self.upload_image(image_path)
+                if not up_name:
+                    return _result(None, err)
+                node_inputs = workflow[native_image_id].setdefault("inputs", {})
+                node_inputs["image"] = up_name
+                try:
+                    _, _, effective_output_id = self._inject_params(
+                        workflow, None, None, write_prompt=False, workflow_file=workflow_file
+                    )
+                except ValueError as exc:
+                    return _result(None, str(exc))
+                self._inject_native_prompt(workflow, prompt)
+                logger.info(f"[ComfyUI] img2img: 原生模式 0% 力度，参考图填入 LoadImage 节点 {native_image_id}")
+            else:
+                if str(prompt or "").strip():
+                    prompt, injected_hints = self._inject_selected_lora_prompt_hints(str(prompt or ""), resolved_loras)
+                    if injected_hints:
+                        logger.info(f"[ComfyUI] injected LoRA prompt hints: {', '.join(injected_hints)}")
+                else:
+                    # 描述留空时保留工作流自带的提示词文本。
+                    prompt = None
+                try:
+                    _, _, effective_output_id = self._inject_params(
+                        workflow, prompt, resolved_loras, workflow_file=workflow_file
+                    )
+                except ValueError as exc:
+                    return _result(None, str(exc))
+            latent_id, latent_err = await self._ensure_txt2img_latent(
+                workflow, workflow_file, width=width, height=height, image_path=image_path
+            )
+            if latent_err:
+                return _result(None, latent_err)
+            self._apply_size_override(workflow, width, height)
+            logger.info(f"[ComfyUI] img2img: denoise=0 不重绘，采样器改用空潜空间 {latent_id} 从零生成")
+        else:
+            upload_src, upscale_tmp = image_path, None
+            if not native_image_id:
+                upload_src, upscale_tmp = self._prepare_img2img_input(image_path, workflow)
             try:
+                up_name, err = await self.upload_image(upload_src)
+                if not up_name:
+                    return _result(None, err)
+            finally:
+                if upscale_tmp:
+                    try:
+                        os.remove(upscale_tmp)
+                    except OSError:
+                        pass
+            if native_image_id:
+                # 原生图生图工作流（自带 LoadImage，如 K2 图生三次元）：把图片填进
+                # 工作流自带的输入节点，保留其潜空间链路，但重绘力度与用户描述要生效，
+                # 否则 100% 也还是工作流自带的 0.18（等于「轻微调整」而非完全重画）。
+                node_inputs = workflow[native_image_id].setdefault("inputs", {})
+                node_inputs["image"] = up_name
+                logger.info(f"[ComfyUI] img2img: 原生模式，图片填入 LoadImage 节点 {native_image_id}")
                 _, _, effective_output_id = self._inject_params(
-                    workflow, prompt, resolved_loras, workflow_file=workflow_file
+                    workflow, None, None, write_prompt=False, workflow_file=workflow_file
                 )
-            except ValueError as exc:
-                return _result(None, str(exc))
+                self._inject_native_prompt(workflow, prompt)
+                applied = self._apply_native_denoise(workflow, denoise)
+                logger.info(f"[ComfyUI] img2img: 原生模式 denoise={denoise} 写入 {applied} 个采样节点")
+            else:
+                resolved_loras = (
+                    self.resolve_lora_selections(lora_selections, workflow_file) if self.lora_control_enabled else []
+                )
+                if str(prompt or "").strip():
+                    prompt, injected_hints = self._inject_selected_lora_prompt_hints(str(prompt or ""), resolved_loras)
+                    if injected_hints:
+                        logger.info(f"[ComfyUI] injected LoRA prompt hints: {', '.join(injected_hints)}")
+                else:
+                    # 描述留空时保留工作流自带的提示词文本。
+                    prompt = None
+                try:
+                    _, _, effective_output_id = self._inject_params(
+                        workflow, prompt, resolved_loras, workflow_file=workflow_file
+                    )
+                except ValueError as exc:
+                    return _result(None, str(exc))
 
-            self._apply_size_override(workflow)
+                self._apply_size_override(workflow, width, height)
 
-            sampler_count, conv_err = self._apply_img2img(workflow, up_name, denoise)
-            if conv_err:
-                return _result(None, conv_err)
-            logger.info(f"[ComfyUI] img2img: uploaded={up_name} denoise={denoise} samplers={sampler_count}")
+                sampler_count, conv_err = self._apply_img2img(workflow, up_name, denoise)
+                if conv_err:
+                    return _result(None, conv_err)
+                logger.info(f"[ComfyUI] img2img: uploaded={up_name} denoise={denoise} samplers={sampler_count}")
 
         if return_metadata:
             metadata["models"] = self._extract_generation_models(workflow)
@@ -2205,6 +2508,10 @@ class ComfyUI:
             deadline = time.monotonic() + self.gen_timeout
             while time.monotonic() < deadline:
                 await asyncio.sleep(1)
+                if cancel_event is not None and cancel_event.is_set():
+                    await self._abort_prompt(session, prompt_id)
+                    logger.info(f"[ComfyUI] 任务已取消 prompt_id={prompt_id}")
+                    return _result(None, self.CANCELED_MESSAGE)
                 try:
                     async with session.get(f"{self.url}/history/{prompt_id}") as h_resp:
                         if h_resp.status != 200:
@@ -2271,6 +2578,21 @@ class ComfyUI:
                     return label
         return "自定义"
 
+    async def _abort_prompt(self, session, prompt_id: str) -> None:
+        """取消 ComfyUI 侧的任务：先从队列删掉，再对正在执行的任务发 interrupt。"""
+        if not prompt_id:
+            return
+        try:
+            async with session.post(f"{self.url}/queue", json={"delete": [prompt_id]}) as resp:
+                await resp.read()
+        except Exception as exc:
+            logger.debug(f"[ComfyUI] 从队列移除任务失败 {prompt_id}: {exc}")
+        try:
+            async with session.post(f"{self.url}/interrupt", json={}) as resp:
+                await resp.read()
+        except Exception as exc:
+            logger.debug(f"[ComfyUI] 中断当前任务失败 {prompt_id}: {exc}")
+
     def _apply_size_override(self, workflow: dict, width: int = None, height: int = None) -> int:
         """把出图尺寸写入工作流的 Latent 尺寸节点。
 
@@ -2326,7 +2648,7 @@ class ComfyUI:
             )
         return updated
 
-    async def generate(self, prompt, lora_selections=None, img_width=None, img_height=None, apply_lora_selections=False, return_metadata=False):
+    async def generate(self, prompt, lora_selections=None, img_width=None, img_height=None, apply_lora_selections=False, return_metadata=False, cancel_event=None):
         """Generate an image with the current workflow.
 
         img_width/img_height 为指令显式分辨率，优先于 image_size 配置覆盖；
@@ -2377,6 +2699,10 @@ class ComfyUI:
             deadline = time.monotonic() + self.gen_timeout
             while time.monotonic() < deadline:
                 await asyncio.sleep(1)
+                if cancel_event is not None and cancel_event.is_set():
+                    await self._abort_prompt(session, prompt_id)
+                    logger.info(f"[ComfyUI] 任务已取消 prompt_id={prompt_id}")
+                    return _result(None, self.CANCELED_MESSAGE)
                 try:
                     async with session.get(f"{self.url}/history/{prompt_id}") as h_resp:
                         if h_resp.status != 200:
@@ -2422,6 +2748,9 @@ class ComfyUI:
     # ------------------------------------------------------------------
     # 图片反推 tag（image -> danbooru tags）
     # ------------------------------------------------------------------
+    # 取消任务时统一返回的文案，调用方据此判定「已停止」而不是失败
+    CANCELED_MESSAGE = "已停止本次任务"
+
     TAG_REVERSE_CLASSIFIER = "DanbooruTagClassifier"
     TAG_REVERSE_TAGGER = "WD14TaggerPlus"
     # API 模式下这些节点会永久等待前端点「继续」，提交前必须剪掉
@@ -2510,7 +2839,7 @@ class ComfyUI:
             categories.append({"key": key, "label": label, "tags": tags, "text": text.strip()})
         return categories
 
-    async def generate_tag_reverse(self, image_path, workflow_file=None, enable_api_query=None, timeout_seconds=None):
+    async def generate_tag_reverse(self, image_path, workflow_file=None, enable_api_query=None, timeout_seconds=None, cancel_event=None):
         """对一张本地图片跑反推工作流，返回按类别分好的 tag。
 
         返回 (payload, error)；payload 含 workflow/image/prompt_id/elapsed/removed_nodes/categories/tags。
@@ -2589,6 +2918,10 @@ class ComfyUI:
             deadline = time.monotonic() + limit
             while time.monotonic() < deadline:
                 await asyncio.sleep(1)
+                if cancel_event is not None and cancel_event.is_set():
+                    await self._abort_prompt(session, prompt_id)
+                    logger.info(f"[ComfyUI] 反推任务已取消 prompt_id={prompt_id}")
+                    return (None, self.CANCELED_MESSAGE)
                 try:
                     async with session.get(f"{self.url}/history/{prompt_id}") as h_resp:
                         if h_resp.status != 200:

@@ -65,6 +65,8 @@ class Element {
   }
   querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
   scrollIntoView() { this.scrolled = true; }
+  focus() { this.focused = true; if (typeof document !== 'undefined' && document.activeElement !== undefined) document.activeElement = this; }
+  blur() { this.focused = false; }
   get options() { return this.children; }
   set src(v) { this._src = v; }
   get src() { return this._src || ""; }
@@ -133,6 +135,7 @@ const bridge = {
   },
   apiPost(endpoint, body) {
     calls.post.push([endpoint, body]);
+    if (endpoint === "page/generate") return Promise.resolve({ task_id: "t-gen", status: "queued", message: "已加入生成队列" });
     if (endpoint === "page/tag-reverse") return Promise.resolve({ task_id: "t-rev", status: "queued", message: "已加入反推队列" });
     if (endpoint === "page/img2img") return Promise.resolve({ task_id: "t-i2i", status: "queued", message: "已加入图生图队列" });
     return Promise.resolve({});
@@ -144,7 +147,7 @@ window.AstrBotPluginPage = bridge;
 let source = fs.readFileSync(path.join(__dirname, "..", "pages", "comfyui", "app.js"), "utf8");const end = source.lastIndexOf("})();");
 assert.notEqual(end, -1, "app IIFE terminator exists");
 source = source.slice(0, end)
-  + "window.__test={switchPanel,state,renderReverseCategories,submitTagReverse,submitImg2Img,setSource,loadTagReverseInfo,loadI2iModels,fallbackCopy};\n"
+  + "window.__test={switchPanel,state,renderReverseCategories,submitTagReverse,submitImg2Img,submitGeneration,setSource,loadTagReverseInfo,loadI2iModels,fallbackCopy,bindEvents};\n"
   + source.slice(end);
 
 const ctx = { window, document, console, Promise, Array, Number, String, Date, Error, Math, URL, JSON, Set, Map, setTimeout, clearTimeout, FileReader: class {} };
@@ -159,6 +162,9 @@ const ui = window.__test;
   el("sideNav").appendChild(btn);
 });
 ["txt2img", "img2img", "reverse"].forEach((p) => el("panel-" + p));
+// 桩里 document.readyState 恒为 loading 且 addEventListener 是空实现，start() 不会跑，
+// 所以手动绑定事件，让按钮点击能触发真实处理函数。
+ui.bindEvents();
 
 (async () => {
   // 1. 三页切换
@@ -230,7 +236,12 @@ const ui = window.__test;
   const clip = new Element("input");
   clip.className = "lora-clip";
   clip.value = "0.7";
-  row.appendChild(chk); row.appendChild(strength); row.appendChild(clip);
+  const strengthRange = new Element("input");
+  strengthRange.className = "lora-strength-range";
+  const clipRange = new Element("input");
+  clipRange.className = "lora-clip-range";
+  row.appendChild(chk); row.appendChild(strengthRange); row.appendChild(strength);
+  row.appendChild(clipRange); row.appendChild(clip);
   el("i2iLoraControls").appendChild(row);
   statusQueue = [{ status: "completed", message: "图生图完成", file: "out.png" }];
   await ui.submitImg2Img();
@@ -281,5 +292,112 @@ const ui = window.__test;
   el("i2iReset").click();
   assert.equal(el("i2iModel").value, "", "reset clears model override");
 
-  console.log("WebUI three-panel interactions OK: nav switch, tag reverse submit/render, img2img payload, per-page workflow, model override");
+  // 8. 图生图描述可留空：空描述照常提交，空串原样发出
+  ui.setSource("i2iSource", { file: "h.png" });
+  ui.state.i2iBusy = false;
+  ui.state.i2iLorasLoaded = true;
+  const beforeBlank = calls.post.filter((c) => c[0] === "page/img2img").length;
+  el("i2iPrompt").value = "   ";
+  el("i2iDenoise").value = "45";
+  await ui.submitImg2Img();
+  await new Promise((r) => setTimeout(r, 60));
+  const blankPosts = calls.post.filter((c) => c[0] === "page/img2img");
+  assert.equal(blankPosts.length, beforeBlank + 1, "blank prompt still posts");
+  assert.equal(blankPosts[blankPosts.length - 1][1].prompt, "", "blank prompt sent as empty string");
+  ui.state.i2iBusy = false;
+
+  // 9. 重绘力度只拦越界值，0 与 100 放行
+  for (const bad of ["-1", "101", "150"]) {
+    el("i2iPrompt").value = "1girl";
+    el("i2iDenoise").value = bad;
+    const before = calls.post.filter((c) => c[0] === "page/img2img").length;
+    await ui.submitImg2Img();
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(calls.post.filter((c) => c[0] === "page/img2img").length, before, "denoise " + bad + " rejected before posting");
+  }
+  for (const edge of ["0", "100"]) {
+    el("i2iPrompt").value = "1girl";
+    el("i2iDenoise").value = edge;
+    const before = calls.post.filter((c) => c[0] === "page/img2img").length;
+    await ui.submitImg2Img();
+    await new Promise((r) => setTimeout(r, 20));
+    const posts = calls.post.filter((c) => c[0] === "page/img2img");
+    assert.equal(posts.length, before + 1, "denoise " + edge + " accepted");
+    assert.equal(posts[posts.length - 1][1].denoise, Number(edge), "denoise " + edge + " forwarded");
+    ui.state.i2iBusy = false;
+  }
+  el("i2iDenoise").value = "45";
+
+  // 10. 停止按钮：图生图取消 → page/cancel + 终态 canceled
+  el("i2iPrompt").value = "1girl, stop test";
+  statusQueue = [{ status: "generating", message: "正在重绘…" }, { status: "canceled", message: "已停止本次重绘" }];
+  await ui.submitImg2Img();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(ui.state.i2iTaskId, "t-i2i", "img2img task id tracked");
+  assert.equal(el("i2iCancel").disabled, false, "stop button enabled while running");
+  await el("i2iCancel").click();
+  const cancelCall = calls.post.find((c) => c[0] === "page/cancel");
+  assert.ok(cancelCall, "cancel request posted");
+  assert.equal(cancelCall[1].task_id, "t-i2i", "cancel targets the running task");
+  await new Promise((r) => setTimeout(r, 1600));
+  assert.equal(ui.state.i2iBusy, false, "img2img busy flag cleared after cancel");
+  assert.equal(ui.state.i2iTaskId, null, "task id cleared after cancel");
+  assert.equal(el("i2iCancel").disabled, true, "stop button disabled when idle");
+  assert.equal(el("i2iBtn").textContent, "开始重绘", "submit button restored after cancel");
+
+  // 11. 停止按钮：反推取消
+  ui.setSource("revSource", { dataUrl: "data:image/png;base64,QUJD" });
+  ui.state.revBusy = false;
+  statusQueue = [{ status: "running", message: "正在反推…" }, { status: "canceled", message: "已停止本次反推" }];
+  await ui.submitTagReverse();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(ui.state.revTaskId, "t-rev", "tag reverse task id tracked");
+  await el("revCancel").click();
+  const revCancelCall = calls.post.filter((c) => c[0] === "page/cancel").pop();
+  assert.equal(revCancelCall[1].task_id, "t-rev", "cancel targets the running tag reverse");
+  await new Promise((r) => setTimeout(r, 1600));
+  assert.equal(ui.state.revBusy, false, "reverse busy flag cleared after cancel");
+  assert.equal(el("revBtn").textContent, "开始反推", "reverse button restored after cancel");
+
+  // 12. 停止按钮：文生图取消
+  ui.state.lorasLoaded = true;
+  ui.state.submitting = false;
+  ui.state.generationBusy = false;
+  el("drawPrompt").value = "1girl, cancel test";
+  statusQueue = [{ status: "generating", message: "正在生成…" }, { status: "canceled", message: "已停止本次生成" }];
+  ui.submitGeneration();
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(ui.state.generationTaskId, "t-gen", "generation task id tracked");
+  await el("generateCancel").click();
+  const genCancelCall = calls.post.filter((c) => c[0] === "page/cancel").pop();
+  assert.equal(genCancelCall[1].task_id, "t-gen", "cancel targets the running generation");
+  await new Promise((r) => setTimeout(r, 1600));
+  assert.equal(ui.state.generationBusy, false, "generation busy flag cleared after cancel");
+  assert.equal(el("generateBtn").disabled, false, "generate button re-enabled after cancel");
+
+  // 13. 中间态 canceling 必须继续轮询（否则界面停在「正在停止…」）
+  ui.state.i2iBusy = false;
+  ui.state.i2iTaskId = null;
+  ui.state.i2iCancelPending = false;
+  ui.setSource("i2iSource", { dataUrl: "data:image/png;base64,QUJD" });
+  ui.state.i2iLorasLoaded = true;
+  el("i2iPrompt").value = "1girl, canceling poll test";
+  el("i2iDenoise").value = "45";
+  statusQueue = [
+    { status: "generating", message: "正在重绘…" },
+    { status: "canceling", message: "正在停止…" },
+    { status: "canceling", message: "正在停止…" },
+    { status: "canceled", message: "已停止本次重绘" },
+  ];
+  await ui.submitImg2Img();
+  await new Promise((r) => setTimeout(r, 60));
+  await el("i2iCancel").click();
+  await new Promise((r) => setTimeout(r, 5200));
+  assert.equal(ui.state.i2iBusy, false, "canceling keeps polling until canceled (busy cleared)");
+  assert.equal(ui.state.i2iTaskId, null, "canceling keeps polling until canceled (task id cleared)");
+  assert.equal(el("i2iCancel").disabled, true, "canceling converges; stop button disabled");
+  assert.equal(el("i2iBtn").textContent, "开始重绘", "canceling converges; submit button restored");
+  assert.ok(String(el("i2iResult").className).indexOf("state-warn") >= 0, "canceled result uses warn tone");
+
+  console.log("WebUI three-panel interactions OK: nav switch, tag reverse submit/render, img2img payload, per-page workflow, model override, optional prompt, denoise 0-100, cancel buttons, canceling poll");
 })().catch((e) => { console.error(e); process.exitCode = 1; });

@@ -24,6 +24,11 @@
     generationTimer: null,
     generationBusy: false,
     submitting: false,
+    generationCancelPending: false,
+    i2iTaskId: null,
+    i2iCancelPending: false,
+    revTaskId: null,
+    revCancelPending: false,
     panel: "txt2img",
     i2iLoras: [],
     i2iModels: [],
@@ -410,9 +415,9 @@
     var box = $("generationResult");
     box.textContent = "";
     if (!result) return;
-    box.className = "generation-result " + (result.status === "failed" ? "state-error" : result.status === "completed" ? "state-success" : "state-pending");
+    box.className = "generation-result " + (result.status === "failed" ? "state-error" : result.status === "completed" ? "state-success" : result.status === "canceled" ? "state-warn" : "state-pending");
     var text = document.createElement("span");
-    text.textContent = result.message || result.status || "";
+    text.textContent = result.message || CANCEL_STATUS[result.status] || result.status || "";
     box.appendChild(text);
     if (result.status === "completed" && result.file) {
       var open = document.createElement("button");
@@ -446,11 +451,14 @@
     apiGet("page/generation-status", { task_id: taskId }).then(function (result) {
       state.generationPollErrors = 0;
       renderGenerationResult(result);
-      if (result.status === "queued" || result.status === "generating") {
+      if (result.status === "queued" || result.status === "generating" || result.status === "canceling") {
         state.generationTimer = window.setTimeout(function () { pollGeneration(taskId); }, 1200);
       } else {
         state.generationBusy = false;
+        state.generationCancelPending = false;
+        state.generationTaskId = null;
         $("generateBtn").disabled = false;
+        syncCancelButton("generateCancel", false, false);
         loadStatus();
         loadHistory();
       }
@@ -481,6 +489,7 @@
     state.submitting = true;
     $("generateBtn").disabled = true;
     $("generateBtn").textContent = "提交中…";
+    syncCancelButton("generateCancel", true, false);
     apiPost("page/generate", { prompt: prompt, loras: loras }).then(function (result) {
       state.generationTaskId = result.task_id;
       state.generationPollCount = 0;
@@ -494,6 +503,7 @@
     }).finally(function () {
       state.submitting = false;
       $("generateBtn").textContent = "生成图片";
+      syncCancelButton("generateCancel", state.generationBusy, state.generationCancelPending);
     });
   }
 
@@ -906,6 +916,37 @@
     });
   }
 
+  /* ================= 停止任务 ================= */
+  var CANCEL_STATUS = { canceled: "已停止", canceling: "正在停止…" };
+
+  /** 让「停止」按钮跟随任务状态；busy 时才可点。 */
+  function syncCancelButton(btnId, busy, pending) {
+    var btn = $(btnId);
+    if (!btn) return;
+    btn.disabled = !busy || !!pending;
+    if (!btn.dataset.idle) btn.dataset.idle = btn.textContent;
+    btn.textContent = pending ? "正在停止…" : btn.dataset.idle;
+  }
+
+  /** 调后端 page/cancel；失败只 toast，不改状态（轮询会收敛）。 */
+  function requestCancel(taskId, onPending, onError) {
+    if (!taskId) { toast("当前没有正在执行的任务"); return Promise.resolve(null); }
+    if (onPending) onPending();
+    return apiPost("page/cancel", { task_id: taskId }).then(function (data) {
+      var msg = (data && data.message) || "正在停止…";
+      toast(msg);
+      return data;
+    }).catch(function (e) {
+      toast(e.message || "停止请求失败");
+      if (onError) onError();
+      return null;
+    });
+  }
+
+  function cancelDone(status, message) {
+    return status === "canceled" ? (message || "已停止本次任务") : null;
+  }
+
   /* ================= 通用任务轮询 ================= */
   function pollTask(taskId, onUpdate, opts) {
     opts = opts || {};
@@ -919,7 +960,7 @@
       }
       apiGet("page/generation-status", { task_id: taskId }).then(function (task) {
         errors = 0;
-        if (task.status === "queued" || task.status === "generating" || task.status === "running") {
+        if (task.status === "queued" || task.status === "generating" || task.status === "running" || task.status === "canceling") {
           onUpdate(task);
           window.setTimeout(tick, 1200);
           return;
@@ -1110,7 +1151,7 @@
     var box = $("i2iResult");
     box.textContent = "";
     if (!task) return;
-    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : "state-pending");
+    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : task.status === "canceled" ? "state-warn" : "state-pending");
     var text = document.createElement("span");
     text.textContent = task.message || task.status || "";
     box.appendChild(text);
@@ -1134,9 +1175,13 @@
     var src = state.i2iSource;
     if (!src) { toast("请先选择源图片"); return; }
     if (!state.i2iLorasLoaded) { toast("LoRA 候选尚未加载，请稍候"); return; }
+    // 描述可以留空：留空时沿用工作流自带的提示词，只按重绘力度改造原图。
     var prompt = $("i2iPrompt").value.trim();
-    var denoise = Number($("i2iDenoise").value);
-    if (!Number.isFinite(denoise) || denoise < 5 || denoise > 95) { toast("重绘力度范围 5%..95%"); return; }
+    if (prompt.length > 4000) { toast("提示词最多 4000 字符"); return; }
+    var denoiseRaw = $("i2iDenoise").value.trim();
+    var denoise = Number(denoiseRaw);
+    if (denoiseRaw === "" || !Number.isFinite(denoise)) { toast("请填写重绘力度（0–100）"); $("i2iDenoise").focus(); return; }
+    if (denoise < 0 || denoise > 100) { toast("重绘力度范围 0%..100%：0 表示不重绘，100 表示完全重画"); $("i2iDenoise").focus(); return; }
     var width = $("i2iW").value.trim();
     var height = $("i2iH").value.trim();
     if (!!width !== !!height) { toast("宽高需同时填写，或都留空"); return; }
@@ -1151,7 +1196,6 @@
       toast("LoRA 权重必须是有效数字，范围 " + state.loraStrengthMin + ".." + state.loraStrengthMax);
       return;
     }
-    if (!prompt) { prompt = ""; }
     var payload = { prompt: prompt, denoise: denoise, loras: loras };
     var wfSel = $("i2iWorkflow");
     var wf = wfSel ? String(wfSel.value || "") : "";
@@ -1163,25 +1207,35 @@
     if (width && height) { payload.width = Number(width); payload.height = Number(height); }
 
     state.i2iBusy = true;
+    state.i2iTaskId = null;
+    state.i2iCancelPending = false;
     $("i2iBtn").disabled = true;
     $("i2iBtn").textContent = "提交中…";
+    syncCancelButton("i2iCancel", true, false);
     renderI2iResult({ status: "pending", message: "已提交，正在重绘…" });
     apiPost("page/img2img", payload).then(function (result) {
+      state.i2iTaskId = result.task_id || null;
       $("i2iBtn").textContent = "重绘中…";
       pollTask(result.task_id, function (task) {
         renderI2iResult(task);
-        if (task.status !== "queued" && task.status !== "generating" && task.status !== "running") {
+        if (task.status !== "queued" && task.status !== "generating" && task.status !== "running" && task.status !== "canceling") {
           state.i2iBusy = false;
+          state.i2iTaskId = null;
+          state.i2iCancelPending = false;
           $("i2iBtn").disabled = !state.i2iSource;
           $("i2iBtn").textContent = "开始重绘";
+          syncCancelButton("i2iCancel", false, false);
           loadStatus();
           loadHistory();
         }
       });
     }).catch(function (e) {
       state.i2iBusy = false;
+      state.i2iTaskId = null;
+      state.i2iCancelPending = false;
       $("i2iBtn").disabled = !state.i2iSource;
       $("i2iBtn").textContent = "开始重绘";
+      syncCancelButton("i2iCancel", false, false);
       renderI2iResult({ status: "failed", message: e.message || "提交失败" });
     });
   }
@@ -1195,6 +1249,7 @@
     $("i2iDenoise").value = "55";
     setSource("i2iSource", null);
     $("i2iResult").textContent = "";
+    if (!state.i2iBusy) syncCancelButton("i2iCancel", false, false);
     $("i2iHistoryPicker").hidden = true;
     document.querySelectorAll("#i2iLoraControls .lora-row").forEach(function (row) {
       var item = state.i2iLoras[Number(row.dataset.loraIndex)] || {};
@@ -1238,7 +1293,7 @@
     var box = $("revResult");
     box.textContent = "";
     if (!task) return;
-    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : "state-pending");
+    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : task.status === "canceled" ? "state-warn" : "state-pending");
     var text = document.createElement("span");
     text.textContent = task.message || task.status || "";
     box.appendChild(text);
@@ -1320,20 +1375,27 @@
     else payload.image = src.dataUrl;
 
     state.revBusy = true;
+    state.revTaskId = null;
+    state.revCancelPending = false;
     $("revBtn").disabled = true;
     $("revBtn").textContent = "反推中…";
+    syncCancelButton("revCancel", true, false);
     $("revOutCard").hidden = true;
     $("revCopyAll").disabled = true;
     renderReverseResult({ status: "pending", message: "已提交，正在反推…" });
     apiPost("page/tag-reverse", payload).then(function (result) {
+      state.revTaskId = result.task_id || null;
       pollTask(result.task_id, function (task) {
-        if (task.status === "queued" || task.status === "running" || task.status === "generating") {
+        if (task.status === "queued" || task.status === "running" || task.status === "generating" || task.status === "canceling") {
           renderReverseResult(task);
           return;
         }
         state.revBusy = false;
+        state.revTaskId = null;
+        state.revCancelPending = false;
         $("revBtn").disabled = !state.revSource;
         $("revBtn").textContent = "开始反推";
+        syncCancelButton("revCancel", false, false);
         renderReverseResult(task);
         if (task.status === "completed") {
           state.revLastTags = task.tags || [];
@@ -1342,8 +1404,11 @@
       });
     }).catch(function (e) {
       state.revBusy = false;
+      state.revTaskId = null;
+      state.revCancelPending = false;
       $("revBtn").disabled = !state.revSource;
       $("revBtn").textContent = "开始反推";
+      syncCancelButton("revCancel", false, false);
       renderReverseResult({ status: "failed", message: e.message || "提交失败" });
     });
   }
@@ -1406,9 +1471,39 @@
 
     bindImagePicker("i2iFile", "i2iSource", "i2iPickHistory", "i2iClear", "i2iHistoryPicker");
     bindImagePicker("revFile", "revSource", "revPickHistory", "revClear", "revHistoryPicker");
+    $("generateCancel").addEventListener("click", function () {
+      if (!state.generationTaskId || state.generationCancelPending) return;
+      requestCancel(state.generationTaskId, function () {
+        state.generationCancelPending = true;
+        syncCancelButton("generateCancel", true, true);
+      }, function () {
+        state.generationCancelPending = false;
+        syncCancelButton("generateCancel", state.generationBusy, false);
+      });
+    });
     $("i2iBtn").addEventListener("click", submitImg2Img);
+    $("i2iCancel").addEventListener("click", function () {
+      if (!state.i2iTaskId || state.i2iCancelPending) return;
+      requestCancel(state.i2iTaskId, function () {
+        state.i2iCancelPending = true;
+        syncCancelButton("i2iCancel", true, true);
+      }, function () {
+        state.i2iCancelPending = false;
+        syncCancelButton("i2iCancel", state.i2iBusy, false);
+      });
+    });
     $("i2iReset").addEventListener("click", resetImg2Img);
     $("revBtn").addEventListener("click", submitTagReverse);
+    $("revCancel").addEventListener("click", function () {
+      if (!state.revTaskId || state.revCancelPending) return;
+      requestCancel(state.revTaskId, function () {
+        state.revCancelPending = true;
+        syncCancelButton("revCancel", true, true);
+      }, function () {
+        state.revCancelPending = false;
+        syncCancelButton("revCancel", state.revBusy, false);
+      });
+    });
     $("revCopyAll").addEventListener("click", copyAllReverseTags);
     $("revWorkflow").addEventListener("change", function () {
       if ($("revWorkflow").value) { state.revInfo = state.revInfo || {}; }

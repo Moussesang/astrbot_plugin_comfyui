@@ -86,6 +86,7 @@
             <div id="loraControls" class="lora-controls"><div class="empty">加载 LoRA 候选中…</div></div>
             <div class="draw-actions">
               <button id="generateBtn" class="btn btn-primary" disabled>生成图片</button>
+              <button id="generateCancel" class="btn btn-danger" type="button" disabled>停止生成</button>
               <button id="resetDrawBtn" class="btn btn-ghost" type="button">清空本次选择</button>
             </div>
             <div id="generationResult" class="generation-result hint" aria-live="polite"></div>
@@ -182,12 +183,13 @@
               <h2>重绘设置</h2>
               <span class="hint">改动仅用于本次，不写回工作流</span>
             </div>
-            <label class="draw-prompt-field">画面描述（可留空，仅按重绘力度改造原图）
+            <label class="draw-prompt-field">画面描述（可留空）
               <textarea id="i2iPrompt" rows="4" maxlength="4000" placeholder="例如：1girl, winter coat, snow"></textarea>
+              <span class="hint">留空时沿用工作流自带的提示词，只按重绘力度改造原图；想换内容就在这里描述。</span>
             </label>
             <div class="size-editor">
-              <label class="size-field">重绘力度 %
-                <input id="i2iDenoise" type="number" min="5" max="95" step="5" value="55" />
+              <label class="size-field">重绘力度 %（0–100）
+                <input id="i2iDenoise" type="number" min="0" max="100" step="5" value="55" />
               </label>
               <label class="size-field">宽（可选）
                 <input id="i2iW" type="number" min="64" max="4096" step="8" placeholder="留空用工作流" />
@@ -203,6 +205,7 @@
             <div id="i2iLoraControls" class="lora-controls"><div class="empty">加载 LoRA 候选中…</div></div>
             <div class="draw-actions">
               <button id="i2iBtn" class="btn btn-primary" disabled>开始重绘</button>
+              <button id="i2iCancel" class="btn btn-danger" type="button" disabled>停止重绘</button>
               <button id="i2iReset" class="btn btn-ghost" type="button">清空本次选择</button>
             </div>
             <div id="i2iResult" class="generation-result hint" aria-live="polite"></div>
@@ -248,6 +251,7 @@
             </div>
             <div class="draw-actions">
               <button id="revBtn" class="btn btn-primary" disabled>开始反推</button>
+              <button id="revCancel" class="btn btn-danger" type="button" disabled>停止反推</button>
               <button id="revCopyAll" class="btn btn-ghost" type="button" disabled>复制全部 tag</button>
             </div>
             <div id="revResult" class="generation-result hint" aria-live="polite"></div>

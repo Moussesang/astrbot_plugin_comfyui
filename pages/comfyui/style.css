@@ -114,6 +114,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -app
 .generation-result.state-success { color: var(--ok); }
 .generation-result.state-error { color: var(--danger); }
 .generation-result.state-pending { color: var(--muted); }
+.generation-result.state-warn { color: var(--warn); }
 @media (max-width: 520px) {
   #app { padding: 10px; }
   .strength-control { grid-template-columns: 82px minmax(70px, 1fr) 70px; gap: 5px; }
