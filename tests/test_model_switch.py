@@ -29,12 +29,41 @@ except ModuleNotFoundError:
 from comfyui_api import ComfyUI
 
 
+async def _fake_page_params():
+    """page_loras 现在会读 query 参数（可选的图生图工作流名），测试里返回空。"""
+    return {}
+
+
 class ModelFamilyTests(unittest.TestCase):
     def test_family_precedence_keeps_anime_separate_from_krea2(self):
         self.assertEqual(ComfyUI._model_family("Anime_Krea2_workflow.json"), "anime")
         self.assertEqual(ComfyUI._model_family("Krea2_v1.safetensors"), "krea2")
         self.assertEqual(ComfyUI._model_family("Anima_lh3d.json"), "anima")
         self.assertEqual(ComfyUI._model_family("other.json"), "unknown")
+
+    def test_krea2_models_named_anime_stay_in_krea2(self):
+        """Krea2 是产品线，名字里带 Anime 也只是它的画风标注，不能算 anime 家族。"""
+        for name in (
+            "Krea-2\\Krea2-krea2Anime_v15_int8_convrot.safetensors",
+            "Krea-2/krea2Anime_v15.safetensors",
+            "Krea2_Anime_v2.safetensors",
+        ):
+            self.assertEqual(ComfyUI._model_family(name), "krea2", name)
+
+    def test_miaomiao_ani_variants_are_anime_family(self):
+        """MiaoMiao 系把 Anima / Anime / Ani 混着命名，都要落到 anime 家族可用的集合里。"""
+        accepted = {"anime"} | set(ComfyUI._FAMILY_SIBLINGS["anime"])
+        for name in (
+            "miaomiao\\MiaoMiao Harem _Ani2.9B_BETA_1.0z.safetensors",
+            "miaomiao\\MiaoMiao Harem _Ani_2.5d_1.0_net.safetensors",
+            "miaomiao\\MiaoMiao Anime reality Ani1.1.safetensors",
+            "miaomiao\\MiaoMiao Harem _Anima_1.6.safetensors",
+        ):
+            self.assertIn(ComfyUI._model_family(name), accepted, name)
+
+    def test_anime_and_anima_are_siblings(self):
+        self.assertEqual(ComfyUI._FAMILY_SIBLINGS["anime"], ("anima",))
+        self.assertEqual(ComfyUI._FAMILY_SIBLINGS["anima"], ("anime",))
 
 
 class ModelSwitchTests(unittest.IsolatedAsyncioTestCase):
@@ -50,7 +79,7 @@ class ModelSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.api.wf_filename = self.workflow_path.name
         self.api.workflow_dir = self.workflow_dir
         self.api.workflow_path = self.workflow_path
-        self.api._load_workflow = lambda: json.loads(json.dumps(self.workflow))
+        self.api._load_workflow = lambda *args, **kwargs: json.loads(json.dumps(self.workflow))
         self.cache_cleared = False
         self.api._clear_lora_caches = lambda: setattr(self, "cache_cleared", True)
 
@@ -79,6 +108,85 @@ class ModelSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("mystery_model.safetensors", context["loaders"][0]["options"])
         self.assertEqual(context["loaders"][1]["current"], "realistic_v1.safetensors")
         self.assertNotIn("realistic_v1.safetensors", context["loaders"][0]["options"])
+
+    async def test_unknown_workflow_name_shows_every_candidate(self):
+        """工作流名看不出家族时不能按当前模型名猜，否则会把别的家族整片藏起来。"""
+        self.api._load_workflow = lambda *args, **kwargs: {
+            "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "mystery_alpha.safetensors"}}
+        }
+        self.api.wf_filename = "custom_pipeline.json"
+        response_by_url = {
+            "http://comfy.invalid/object_info/UNETLoader": {"UNETLoader": {"input": {"required": {
+                "unet_name": [["mystery_alpha.safetensors", "anime_v2.safetensors", "Krea2_Anime_v15.safetensors"]]
+            }}}},
+        }
+
+        class Response:
+            def __init__(self, data): self.status, self.data = 200, data
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            async def json(self, **kwargs): return self.data
+
+        class Session:
+            def __init__(self, **kwargs): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            def get(self, url): return Response(response_by_url[url])
+
+        with patch("comfyui_api.aiohttp.ClientSession", Session):
+            context = await self.api.get_model_switch_context()
+        loader = context["loaders"][0]
+        self.assertEqual(loader["family"], "unknown")
+        self.assertFalse(loader["filtered"])
+        self.assertEqual(loader["excluded_count"], 0)
+        self.assertEqual(
+            sorted(loader["options"]),
+            sorted(["mystery_alpha.safetensors", "anime_v2.safetensors", "Krea2_Anime_v15.safetensors"]),
+        )
+
+    async def test_foreign_naming_keeps_every_candidate_and_ranks_same_dir_first(self):
+        """别家的工作流/模型命名认不出家族时：不隐藏任何候选，同目录的排前面。"""
+        self.api.wf_filename = "ComfyUI_user_pipeline.json"
+        self.api._load_workflow = lambda *args, **kwargs: {
+            "1": {"class_type": "CheckpointLoaderSimple",
+                  "inputs": {"ckpt_name": "sdxl\\my_custom_mix_v3.safetensors"}}
+        }
+        response_by_url = {
+            "http://comfy.invalid/object_info/CheckpointLoaderSimple": {
+                "CheckpointLoaderSimple": {"input": {"required": {"ckpt_name": [[
+                    "sdxl\\my_custom_mix_v3.safetensors",
+                    "other\\juggernautXL_v9.safetensors",
+                    "sdxl\\another_local_mix.safetensors",
+                    "totally_random_name.safetensors",
+                ]]}}}
+            },
+        }
+
+        class Response:
+            def __init__(self, data): self.status, self.data = 200, data
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            async def json(self, **kwargs): return self.data
+
+        class Session:
+            def __init__(self, **kwargs): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            def get(self, url): return Response(response_by_url[url])
+
+        with patch("comfyui_api.aiohttp.ClientSession", Session):
+            context = await self.api.get_model_switch_context()
+        loader = context["loaders"][0]
+        self.assertEqual(loader["family"], "unknown")
+        self.assertFalse(loader["filtered"])
+        self.assertEqual(loader["excluded_count"], 0)
+        self.assertEqual(len(loader["options"]), 4)
+        # 同目录（sdxl\）的两个排在最前面，且它们之间的相对顺序不被破坏。
+        self.assertEqual(
+            loader["options"][:2],
+            ["sdxl\\my_custom_mix_v3.safetensors", "sdxl\\another_local_mix.safetensors"],
+        )
+        self.assertIn("totally_random_name.safetensors", loader["options"])
 
     async def test_switch_backups_then_atomically_replaces_and_clears_cache(self):
         async def context():
@@ -241,7 +349,7 @@ class WorkflowLoraCatalogTests(unittest.TestCase):
                 {"name": "beta.safetensors", "active": False, "strength": 1, "clipStrength": 1},
             ]}}},
         }
-        api._load_workflow = lambda: workflow
+        api._load_workflow = lambda *args, **kwargs: workflow
         api._merge_scanned_lora_catalog = lambda catalog: catalog
         api._apply_manifest_metadata = lambda catalog: catalog
         context = api.get_lora_runtime_context()
@@ -266,7 +374,7 @@ class PageLorasEndpointTests(unittest.IsolatedAsyncioTestCase):
             lora_strength_min = 0.0
             lora_strength_max = 1.5
             max_lora_count = 4
-            def get_lora_runtime_context(self):
+            def get_lora_runtime_context(self, workflow_file=None):
                 return {"supported": True, "catalog": {"x": {"workflow_name": "x", "default_strength": 0.7, "default_clip_strength": 0.6, "trigger_options": [], "tags": []}}}
             @staticmethod
             def _coerce_lora_strength(value, default):
@@ -274,6 +382,8 @@ class PageLorasEndpointTests(unittest.IsolatedAsyncioTestCase):
 
         plugin = type("PluginFixture", (), {})()
         plugin._plugin_page_identity = lambda: "dashboard-user"
+        plugin._page_params = _fake_page_params
+        plugin._page_img2img_workflow = lambda raw, api: (str(raw or ""), "")
         plugin.api = API()
         plugin.lora_control_enabled = False
         result = asyncio.run(page_loras(plugin))

@@ -1,0 +1,50 @@
+{
+  "1": {
+    "inputs": {
+      "image": "example.png"
+    },
+    "class_type": "LoadImage",
+    "_meta": {
+      "title": "反推输入图片"
+    }
+  },
+  "2": {
+    "inputs": {
+      "model": "wd-eva02-large-tagger-v3",
+      "threshold": 0.35,
+      "character_threshold": 0.85,
+      "device": "auto",
+      "replace_underscore": false,
+      "escape_parens": false,
+      "sort_by_confidence": false,
+      "trailing_comma": false,
+      "exclude_tags": "",
+      "preprocess": "auto",
+      "color_order": "auto",
+      "unload_after_run": false,
+      "image": [
+        "1",
+        0
+      ]
+    },
+    "class_type": "WD14TaggerPlus",
+    "_meta": {
+      "title": "WD14 反推"
+    }
+  },
+  "3": {
+    "inputs": {
+      "原始标签": [
+        "2",
+        0
+      ],
+      "分类模式": "D站模式",
+      "启用API查询": false,
+      "使用本地数据库": true
+    },
+    "class_type": "DanbooruTagClassifier",
+    "_meta": {
+      "title": "标签分类器"
+    }
+  }
+}

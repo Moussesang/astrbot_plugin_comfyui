@@ -119,3 +119,51 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -app
   .strength-control { grid-template-columns: 82px minmax(70px, 1fr) 70px; gap: 5px; }
   .model-select-row { align-items: stretch; flex-direction: column; }
 }
+
+/* ===== 三页布局（文生图 / 图生图 / 反推） ===== */
+#app { max-width: 1240px; }
+.page-body { display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 16px; align-items: start; }
+.side-nav { position: sticky; top: 14px; display: flex; flex-direction: column; gap: 6px; padding: 10px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
+.nav-item { display: flex; align-items: center; gap: 9px; width: 100%; padding: 10px 12px; border: 1px solid transparent; border-radius: 9px; background: transparent; color: var(--text); font-size: 13px; text-align: left; cursor: pointer; transition: background .15s, color .15s, border-color .15s; }
+.nav-item:hover { background: var(--primary-weak); }
+.nav-item.active { border-color: var(--primary); background: var(--primary-weak); color: var(--primary); font-weight: 600; }
+.nav-ico { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 20px; border-radius: 6px; background: var(--primary-weak); color: var(--primary); font-size: 12px; }
+.nav-item.active .nav-ico { background: var(--primary); color: #fff; }
+.panels { min-width: 0; }
+.panel[hidden] { display: none; }
+
+/* 上传与选择 */
+.upload-row { display: flex; flex-wrap: wrap; gap: 9px; align-items: center; margin-bottom: 10px; }
+.upload-btn { display: inline-flex; align-items: center; cursor: pointer; }
+.upload-preview { margin-top: 4px; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--bg); max-width: 360px; }
+.upload-preview img { display: block; width: 100%; height: auto; }
+.history-picker { margin-top: 10px; max-height: 340px; overflow-y: auto; padding-right: 4px; }
+.history-picker .history-grid { grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; }
+.history-picker .h-cell .h-tag { font-size: 10px; }
+.toggle-field { display: inline-flex; align-items: center; gap: 7px; font-size: 12px; color: var(--text); padding: 6px 2px; }
+.toggle-field input[type="checkbox"] { accent-color: var(--primary); width: 15px; height: 15px; }
+
+/* 反推结果分类 */
+.tag-categories { display: flex; flex-direction: column; gap: 10px; }
+.tag-category { border: 1px solid var(--border); border-radius: 10px; padding: 9px 11px; background: var(--bg); }
+.tag-category-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+.tag-category-name { font-size: 12px; font-weight: 600; color: var(--text); }
+.tag-category-count { font-size: 11px; color: var(--muted); }
+.tag-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.tag-chip { display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); color: var(--text); font-size: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; cursor: pointer; }
+.tag-chip:hover { border-color: var(--primary); color: var(--primary); }
+.tag-chip.copied { border-color: var(--ok); color: var(--ok); }
+.tag-empty { font-size: 12px; color: var(--muted); }
+
+@media (max-width: 860px) {
+  .page-body { grid-template-columns: minmax(0, 1fr); }
+  .side-nav { position: static; flex-direction: row; overflow-x: auto; }
+  .nav-item { width: auto; flex: 0 0 auto; }
+}
+
+/* 图生图页：工作流 + 模型 两级下拉并排 */
+#i2iWorkflow, #i2iModel { min-width: 190px; max-width: 320px; }
+#i2iModelMeta { margin-top: 2px; }
+@media (max-width: 520px) {
+  #i2iWorkflow, #i2iModel { min-width: 0; max-width: none; width: 100%; }
+}

@@ -43,6 +43,12 @@
         "hint": "留空则自动寻找第一个包含图片的输出节点",
         "default": ""
       },
+      "max_backups": {
+        "title": "每个工作流保留的备份份数",
+        "description": "修改工作流尺寸或切换 Checkpoint/UNet 时会在 workflow_backups/ 生成备份；同一个工作流最多保留这么多份（两类备份合计），超出按修改时间删除最旧的一份",
+        "type": "int",
+        "default": 20
+      },
       "timeout_seconds": {
         "title": "生成超时时间（秒）",
         "description": "等待 ComfyUI 完成出图的最长时间，超时才会判定失败",
@@ -215,6 +221,36 @@
         "type": "bool",
         "default": false,
         "hint": "工具直发路线受 AstrBot 核心限制：工具直发后 Agent 轮次立即结束，不会补文字回复。/画 指令不受此开关影响"
+      }
+    }
+  },
+  "tag_reverse": {
+    "description": "图片反推 tag（图生词）配置",
+    "type": "object",
+    "items": {
+      "workflow_file": {
+        "title": "反推工作流文件",
+        "description": "用于反推 tag 的工作流（JSON API 格式），放在插件数据目录 workflow/ 下；留空使用内置 wd_reverse_api.json",
+        "type": "string",
+        "default": "wd_reverse_api.json"
+      },
+      "enable_api_query": {
+        "title": "启用 Danbooru API 在线查询",
+        "description": "开启后分类器会在线查询 danbooru 补全分类信息，每个标签可能等 10 秒超时；关闭时只用本地数据库，实测约 2 秒完成",
+        "type": "bool",
+        "default": false
+      },
+      "img2img_denoise": {
+        "title": "图生图默认重绘力度",
+        "description": "WebUI 图生图页的默认 denoise 百分比（5~95），页面里可以临时改",
+        "type": "int",
+        "default": 55
+      },
+      "timeout_seconds": {
+        "title": "反推超时时间（秒）",
+        "description": "单次反推任务的最长等待时间",
+        "type": "int",
+        "default": 600
       }
     }
   },

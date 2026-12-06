@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ComfyUI 画图</title>
-  <link rel="stylesheet" href="./style.css?v=20261206-v300" />
+  <link rel="stylesheet" href="./style.css?v=20261206-v310" />
   <style>
     .size-editor { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; }
     .size-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #6b7280); }
@@ -29,92 +29,240 @@
       </div>
     </header>
 
-    <section class="card status-card">
-      <div class="status-grid">
-        <div class="status-item"><span class="label">服务器</span><span id="stServer" class="value">—</span></div>
-        <div class="status-item"><span class="label">当前工作流</span><span id="stWorkflow" class="value">—</span></div>
-        <div class="status-item"><span class="label">出图尺寸</span><span id="stSize" class="value">—</span></div>
-        <div class="status-item"><span class="label">出图总数</span><span id="stCount" class="value">—</span></div>
-      </div>
-    </section>
+    <div class="page-body">
+      <aside class="side-nav" id="sideNav">
+        <button class="nav-item active" type="button" data-panel="txt2img">
+          <span class="nav-ico">✎</span><span class="nav-text">文生图</span>
+        </button>
+        <button class="nav-item" type="button" data-panel="img2img">
+          <span class="nav-ico">◧</span><span class="nav-text">图生图</span>
+        </button>
+        <button class="nav-item" type="button" data-panel="reverse">
+          <span class="nav-ico">⌕</span><span class="nav-text">反推</span>
+        </button>
+      </aside>
 
-    <section class="card">
-      <div class="card-head">
-        <h2>工作流</h2>
-        <span class="hint">点击切换当前工作流</span>
-      </div>
-      <div id="workflowList" class="workflow-list"><div class="empty">加载中…</div></div>
-    </section>
+      <main class="panels">
+        <!-- ================= 文生图 ================= -->
+        <div class="panel" id="panel-txt2img">
+          <section class="card status-card">
+            <div class="status-grid">
+              <div class="status-item"><span class="label">服务器</span><span id="stServer" class="value">—</span></div>
+              <div class="status-item"><span class="label">当前工作流</span><span id="stWorkflow" class="value">—</span></div>
+              <div class="status-item"><span class="label">出图尺寸</span><span id="stSize" class="value">—</span></div>
+              <div class="status-item"><span class="label">出图总数</span><span id="stCount" class="value">—</span></div>
+            </div>
+          </section>
 
-    <section class="card" id="modelsCard">
-      <div class="card-head">
-        <h2>Checkpoint / UNet 模型</h2>
-        <span id="modelsMeta" class="hint">读取中…</span>
-      </div>
-      <div id="modelControls" class="model-controls"><div class="empty">加载模型候选中…</div></div>
-      <div class="size-note hint">保存到当前工作流并自动备份。兼容分类依工作流/模型名称推断；ComfyUI 的模型列表仍是最终校验依据。</div>
-    </section>
+          <section class="card">
+            <div class="card-head">
+              <h2>工作流</h2>
+              <span class="hint">点击切换当前工作流</span>
+            </div>
+            <div id="workflowList" class="workflow-list"><div class="empty">加载中…</div></div>
+          </section>
 
-    <section class="card" id="drawCard">
-      <div class="card-head">
-        <h2>单次生成</h2>
-        <span id="drawMeta" class="hint">LoRA 与权重仅用于本次生成，不写回工作流</span>
-      </div>
-      <label class="draw-prompt-field">提示词
-        <textarea id="drawPrompt" rows="4" maxlength="4000" placeholder="描述本次要生成的画面…"></textarea>
-      </label>
-      <div class="draw-toolbar">
-        <span class="hint">勾选本次要启用的 LoRA；未勾选的默认 LoRA 本次停用，不改工作流。</span>
-        <span id="loraMeta" class="hint">读取 LoRA 候选中…</span>
-      </div>
-      <div id="loraControls" class="lora-controls"><div class="empty">加载 LoRA 候选中…</div></div>
-      <div class="draw-actions">
-        <button id="generateBtn" class="btn btn-primary" disabled>生成图片</button>
-        <button id="resetDrawBtn" class="btn btn-ghost" type="button">清空本次选择</button>
-      </div>
-      <div id="generationResult" class="generation-result hint" aria-live="polite"></div>
-    </section>
+          <section class="card" id="modelsCard">
+            <div class="card-head">
+              <h2>Checkpoint / UNet 模型</h2>
+              <span id="modelsMeta" class="hint">读取中…</span>
+            </div>
+            <div id="modelControls" class="model-controls"><div class="empty">加载模型候选中…</div></div>
+            <div class="size-note hint">保存到当前工作流并自动备份。兼容分类依工作流/模型名称推断；ComfyUI 的模型列表仍是最终校验依据。</div>
+          </section>
 
-    <section class="card">
-      <div class="card-head">
-        <h2>出图尺寸</h2>
-        <span id="sizeMeta" class="hint">读取中…</span>
-      </div>
-      <div class="size-editor">
-        <label class="size-field">比例
-          <select id="sizeRatio">
-            <option value="">自定义</option>
-            <option value="1024x1024">1:1 · 1024×1024</option>
-            <option value="832x1248">2:3 · 832×1248</option>
-            <option value="1248x832">3:2 · 1248×832</option>
-            <option value="864x1152">3:4 · 864×1152</option>
-            <option value="1152x864">4:3 · 1152×864</option>
-            <option value="720x1280">9:16 · 720×1280</option>
-            <option value="1280x720">16:9 · 1280×720</option>
-            <option value="2688x1152">21:9 · 2688×1152</option>
-          </select>
-        </label>
-        <label class="size-field">宽
-          <input id="sizeW" type="number" min="64" max="4096" step="8" />
-        </label>
-        <label class="size-field">高
-          <input id="sizeH" type="number" min="64" max="4096" step="8" />
-        </label>
-        <button id="saveSize" class="btn btn-primary" disabled>保存尺寸</button>
-      </div>
-      <div class="size-note hint">保存会修改当前工作流文件（自动备份到 workflow_backups），并同步节点的画幅比例（aspect_ratio）与倍数要求（如 16 的倍数），下次出图即生效。</div>
-    </section>
+          <section class="card" id="drawCard">
+            <div class="card-head">
+              <h2>单次生成</h2>
+              <span id="drawMeta" class="hint">LoRA 与权重仅用于本次生成，不写回工作流</span>
+            </div>
+            <label class="draw-prompt-field">提示词
+              <textarea id="drawPrompt" rows="4" maxlength="4000" placeholder="描述本次要生成的画面…"></textarea>
+            </label>
+            <div class="draw-toolbar">
+              <span class="hint">勾选本次要启用的 LoRA；未勾选的默认 LoRA 本次停用，不改工作流。</span>
+              <span id="loraMeta" class="hint">读取 LoRA 候选中…</span>
+            </div>
+            <div id="loraControls" class="lora-controls"><div class="empty">加载 LoRA 候选中…</div></div>
+            <div class="draw-actions">
+              <button id="generateBtn" class="btn btn-primary" disabled>生成图片</button>
+              <button id="resetDrawBtn" class="btn btn-ghost" type="button">清空本次选择</button>
+            </div>
+            <div id="generationResult" class="generation-result hint" aria-live="polite"></div>
+          </section>
 
-    <section class="card">
-      <div class="card-head">
-        <h2>出图历史</h2>
-        <span id="historyMeta" class="hint"></span>
-      </div>
-      <div id="historyGrid" class="history-grid"><div class="empty">加载中…</div></div>
-      <div class="load-more-row">
-        <button id="moreBtn" class="btn btn-ghost" hidden>加载更多</button>
-      </div>
-    </section>
+          <section class="card">
+            <div class="card-head">
+              <h2>出图尺寸</h2>
+              <span id="sizeMeta" class="hint">读取中…</span>
+            </div>
+            <div class="size-editor">
+              <label class="size-field">比例
+                <select id="sizeRatio">
+                  <option value="">自定义</option>
+                  <option value="1024x1024">1:1 · 1024×1024</option>
+                  <option value="832x1248">2:3 · 832×1248</option>
+                  <option value="1248x832">3:2 · 1248×832</option>
+                  <option value="864x1152">3:4 · 864×1152</option>
+                  <option value="1152x864">4:3 · 1152×864</option>
+                  <option value="720x1280">9:16 · 720×1280</option>
+                  <option value="1280x720">16:9 · 1280×720</option>
+                  <option value="2688x1152">21:9 · 2688×1152</option>
+                </select>
+              </label>
+              <label class="size-field">宽
+                <input id="sizeW" type="number" min="64" max="4096" step="8" />
+              </label>
+              <label class="size-field">高
+                <input id="sizeH" type="number" min="64" max="4096" step="8" />
+              </label>
+              <button id="saveSize" class="btn btn-primary" disabled>保存尺寸</button>
+            </div>
+            <div class="size-note hint">保存会修改当前工作流文件（自动备份到 workflow_backups），并同步节点的画幅比例（aspect_ratio）与倍数要求（如 16 的倍数），下次出图即生效。</div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>出图历史</h2>
+              <span id="historyMeta" class="hint"></span>
+            </div>
+            <div id="historyGrid" class="history-grid"><div class="empty">加载中…</div></div>
+            <div class="load-more-row">
+              <button id="moreBtn" class="btn btn-ghost" hidden>加载更多</button>
+            </div>
+          </section>
+        </div>
+
+        <!-- ================= 图生图 ================= -->
+        <div class="panel" id="panel-img2img" hidden>
+          <section class="card">
+            <div class="card-head">
+              <h2>源图片</h2>
+              <span id="i2iMeta" class="hint">上传一张图，或从出图历史里挑</span>
+            </div>
+            <div class="upload-row">
+              <label class="btn btn-ghost upload-btn">
+                <input id="i2iFile" type="file" accept="image/*" hidden />
+                选择本地图片
+              </label>
+              <button id="i2iPickHistory" class="btn btn-ghost" type="button">从历史选择</button>
+              <button id="i2iClear" class="btn btn-ghost" type="button">清除</button>
+            </div>
+            <div id="i2iPreview" class="upload-preview" hidden>
+              <img id="i2iPreviewImg" alt="源图片" />
+            </div>
+            <div id="i2iHistoryPicker" class="history-picker" hidden>
+              <div id="i2iHistoryGrid" class="history-grid"></div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>图生图工作流</h2>
+              <span id="i2iWorkflowMeta" class="hint">读取工作流中…</span>
+            </div>
+            <div class="size-editor">
+              <label class="size-field">使用工作流
+                <select id="i2iWorkflow">
+                  <option value="">跟随当前工作流</option>
+                </select>
+              </label>
+              <label class="size-field">模型（Checkpoint / UNet）
+                <select id="i2iModel">
+                  <option value="">跟随工作流默认</option>
+                </select>
+              </label>
+            </div>
+            <p id="i2iModelMeta" class="hint">读取模型候选中…</p>
+            <p class="hint">只影响本页重绘，不会切换文生图正在用的工作流，也不会写回工作流文件；QQ 侧 <code>/图生图</code> 指令仍然用当前工作流与它自己的模型。</p>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>重绘设置</h2>
+              <span class="hint">改动仅用于本次，不写回工作流</span>
+            </div>
+            <label class="draw-prompt-field">画面描述（可留空，仅按重绘力度改造原图）
+              <textarea id="i2iPrompt" rows="4" maxlength="4000" placeholder="例如：1girl, winter coat, snow"></textarea>
+            </label>
+            <div class="size-editor">
+              <label class="size-field">重绘力度 %
+                <input id="i2iDenoise" type="number" min="5" max="95" step="5" value="55" />
+              </label>
+              <label class="size-field">宽（可选）
+                <input id="i2iW" type="number" min="64" max="4096" step="8" placeholder="留空用工作流" />
+              </label>
+              <label class="size-field">高（可选）
+                <input id="i2iH" type="number" min="64" max="4096" step="8" placeholder="留空用工作流" />
+              </label>
+            </div>
+            <div class="draw-toolbar">
+              <span class="hint">勾选本次要启用的 LoRA；未勾选的默认 LoRA 本次停用。</span>
+              <span id="i2iLoraMeta" class="hint">读取 LoRA 候选中…</span>
+            </div>
+            <div id="i2iLoraControls" class="lora-controls"><div class="empty">加载 LoRA 候选中…</div></div>
+            <div class="draw-actions">
+              <button id="i2iBtn" class="btn btn-primary" disabled>开始重绘</button>
+              <button id="i2iReset" class="btn btn-ghost" type="button">清空本次选择</button>
+            </div>
+            <div id="i2iResult" class="generation-result hint" aria-live="polite"></div>
+          </section>
+        </div>
+
+        <!-- ================= 反推 ================= -->
+        <div class="panel" id="panel-reverse" hidden>
+          <section class="card">
+            <div class="card-head">
+              <h2>待反推图片</h2>
+              <span id="revMeta" class="hint">上传图片，或从出图历史里挑</span>
+            </div>
+            <div class="upload-row">
+              <label class="btn btn-ghost upload-btn">
+                <input id="revFile" type="file" accept="image/*" hidden />
+                选择本地图片
+              </label>
+              <button id="revPickHistory" class="btn btn-ghost" type="button">从历史选择</button>
+              <button id="revClear" class="btn btn-ghost" type="button">清除</button>
+            </div>
+            <div id="revPreview" class="upload-preview" hidden>
+              <img id="revPreviewImg" alt="待反推图片" />
+            </div>
+            <div id="revHistoryPicker" class="history-picker" hidden>
+              <div id="revHistoryGrid" class="history-grid"></div>
+            </div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>反推设置</h2>
+              <span id="revWorkflowMeta" class="hint">读取中…</span>
+            </div>
+            <div class="size-editor">
+              <label class="size-field">反推工作流
+                <select id="revWorkflow"><option value="">内置 wd_reverse_api.json</option></select>
+              </label>
+              <label class="toggle-field">
+                <input id="revApiQuery" type="checkbox" />
+                <span>启用 Danbooru 在线查询（慢）</span>
+              </label>
+            </div>
+            <div class="draw-actions">
+              <button id="revBtn" class="btn btn-primary" disabled>开始反推</button>
+              <button id="revCopyAll" class="btn btn-ghost" type="button" disabled>复制全部 tag</button>
+            </div>
+            <div id="revResult" class="generation-result hint" aria-live="polite"></div>
+          </section>
+
+          <section class="card" id="revOutCard" hidden>
+            <div class="card-head">
+              <h2>反推结果</h2>
+              <span id="revOutMeta" class="hint"></span>
+            </div>
+            <div id="revCategories" class="tag-categories"></div>
+          </section>
+        </div>
+      </main>
+    </div>
   </div>
 
   <!-- 详情抽屉 -->
@@ -144,6 +292,6 @@
 
   <div id="toast" class="toast" hidden></div>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./app.js?v=20261206-history-model-fix-v302"></script>
+  <script src="./app.js?v=20261206-tagrev-v310"></script>
 </body>
 </html>

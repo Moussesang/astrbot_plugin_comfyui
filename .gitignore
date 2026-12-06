@@ -39,6 +39,9 @@ html_render_cache/
 # 日志
 *.log
 
+# 测试临时目录（本地跑测试时生成）
+.testtmp/
+
 # 环境变量/密钥
 .env
 .env.*

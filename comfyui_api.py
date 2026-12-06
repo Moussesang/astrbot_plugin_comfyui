@@ -26,6 +26,71 @@ LORA_FILE_EXTENSIONS = {
 }
 LORA_CLEAR_DEFAULTS_TOKEN = "!clear_defaults"
 
+# 每个工作流文件保留的备份份数上限（超出按修改时间删最旧）
+WORKFLOW_BACKUP_KEEP = 20
+
+_BACKUP_NAME_PATTERNS = (
+    re.compile(r"^(?P<stem>.+?)\.model-switch-\d{8}-\d{6}-\d{9}-[0-9a-f]{8}\.json$"),
+    re.compile(r"^(?P<stem>.+?)\.(?P<stamp>\d{10})(?:-[0-9a-f]{8})?\.json$"),
+)
+
+
+def _workflow_backup_stem(name: str):
+    """从备份文件名还原它所属的工作流文件名；不是备份文件则返回 None。"""
+    for pattern in _BACKUP_NAME_PATTERNS:
+        match = pattern.match(str(name or ""))
+        if match:
+            return match.group("stem")
+    return None
+
+
+def prune_workflow_backups(backup_dir, keep: int = WORKFLOW_BACKUP_KEEP, stem: str = None) -> list:
+    """按工作流文件分组只保留最近 keep 份备份，返回被删除的文件名列表。
+
+    分组依据是文件名的「所属工作流」部分，大小修改备份
+    （``<stem>.<时间戳>.json``）与模型切换备份
+    （``<stem>.model-switch-<时间戳>-<随机>.json``）计入**同一个预算**，
+    因此每个工作流在磁盘上最多留下 keep 份备份（两类合计），
+    不会因为两种来源各自堆积而突破上限；给了 stem 时只处理该工作流。
+    """
+    directory = Path(backup_dir)
+    if not directory.is_dir():
+        return []
+    try:
+        keep = max(1, int(keep))
+    except (TypeError, ValueError):
+        keep = WORKFLOW_BACKUP_KEEP
+
+    groups = {}
+    for entry in directory.iterdir():
+        try:
+            if not entry.is_file():
+                continue
+        except OSError:
+            continue
+        owner = _workflow_backup_stem(entry.name)
+        if not owner:
+            continue
+        if stem and owner != stem:
+            continue
+        groups.setdefault(owner, []).append(entry)
+
+    removed = []
+    for files in groups.values():
+        if len(files) <= keep:
+            continue
+        files.sort(key=lambda item: (item.stat().st_mtime_ns, item.name), reverse=True)
+        for stale in files[keep:]:
+            try:
+                stale.unlink()
+                removed.append(stale.name)
+            except OSError as exc:
+                logger.warning(f"[ComfyUI] 清理旧工作流备份失败 {stale.name}: {exc}")
+    if removed:
+        logger.info(f"[ComfyUI] 已清理 {len(removed)} 份过期工作流备份（每个工作流保留最近 {keep} 份）")
+    return removed
+
+
 
 def _normalize_server_address(server_address):
     server_address = (server_address or "").strip()
@@ -136,6 +201,29 @@ class ComfyUI:
 
         self.workflow_dir = self.data_dir / "workflow"
         self.workflow_path = self.workflow_dir / self.wf_filename
+        try:
+            self.workflow_backup_keep = max(1, int(wf_conf.get("max_backups", WORKFLOW_BACKUP_KEEP) or WORKFLOW_BACKUP_KEEP))
+        except (TypeError, ValueError):
+            self.workflow_backup_keep = WORKFLOW_BACKUP_KEEP
+
+        tag_conf = config.get("tag_reverse", {}) or {}
+        self.tag_reverse_workflow = str(
+            tag_conf.get("workflow_file") or "wd_reverse_api.json"
+        ).strip()
+        self.tag_reverse_enable_api_query = bool(tag_conf.get("enable_api_query", False))
+        self.tag_reverse_default_denoise = tag_conf.get("img2img_denoise", 55)
+        try:
+            self.tag_reverse_default_denoise = float(self.tag_reverse_default_denoise)
+        except (TypeError, ValueError):
+            self.tag_reverse_default_denoise = 55.0
+        if self.tag_reverse_default_denoise > 1.0:
+            self.tag_reverse_default_denoise = self.tag_reverse_default_denoise / 100.0
+        self.tag_reverse_default_denoise = min(0.95, max(0.05, self.tag_reverse_default_denoise))
+        try:
+            self.tag_reverse_timeout = max(30, int(tag_conf.get("timeout_seconds", 600) or 600))
+        except (TypeError, ValueError):
+            self.tag_reverse_timeout = 600
+
         self._lora_context_cache = None
         self._lora_context_cache_key = None
         self._lora_context_cache_at = 0.0
@@ -177,22 +265,63 @@ class ComfyUI:
             f"当前节点设置: Positive={self.input_id}, Negative={self.neg_node_id}, Output={self.output_id or '自动'}"
         )
 
+    # 同一批模型的不同叫法：过滤候选时互相放行。
+    # MiaoMiao 系把 Anima / Anime 混着命名，而工作流名只会写其中一个。
+    _FAMILY_SIBLINGS = {"anime": ("anima",), "anima": ("anime",)}
+
+    # 标记表按「产品线」组织，覆盖常见第三方生态。缺一条只会退化成 unknown，
+    # 而 unknown 是「不过滤」，所以宁可少写也不要写错 —— 误判才会真的藏模型。
+    _ANIME_MARKERS = re.compile(
+        r"noobai|illustrious|pony|novelai|waifu|anime|(?<![a-z])ani[\s_.-]*[0-9]"
+        r"|(?<![a-z])anything(?![a-z])|abyssorange|(?<![a-z])meinamix|(?<![a-z])toonyou"
+        r"|counterfeit|bluepencil|(?<![a-z])aam(?![a-z])|orange[\s_.-]*mix"
+    )
+    _KREA2_MARKERS = re.compile(r"krea[\s_.-]*2")
+    # 其余产品线：靠名字前缀或目录名就能稳定区分，不按画风细分。
+    _BRAND_MARKERS = (
+        ("flux", re.compile(r"(?<![a-z])flux(?:[\s_.-]*1)?(?![a-z])")),
+        ("sd15", re.compile(r"(?<![a-z])sd[\s_.-]*1(?:[\s_.-]*5)?(?![0-9a-z])|v1-[0-9]-pruned")),
+        ("sdxl", re.compile(r"(?<![a-z])sd[\s_.-]*xl(?![a-z])|(?<![a-z])xl(?![a-z])|juggernaut")),
+        ("hidream", re.compile(r"hi[\s_.-]*dream")),
+        ("hunyuandit", re.compile(r"hunyuan")),
+        ("kolors", re.compile(r"kolors")),
+        ("lumina", re.compile(r"lumina")),
+        ("chroma", re.compile(r"chroma")),
+        ("qwen-image", re.compile(r"qwen")),
+        ("wan", re.compile(r"(?<![a-z])wan[\s_.-]*2(?:[\s_.-]*2)?(?![0-9])")),
+        ("seedream", re.compile(r"seedream|seedvr")),
+    )
+
+    @staticmethod
+    def _model_top_dir(value: str) -> str:
+        """取模型相对路径的第一层目录；平铺在模型根目录时返回空串。"""
+        parts = [part for part in str(value or "").replace("\\", "/").split("/") if part]
+        return parts[0].casefold() if len(parts) > 1 else ""
+
     @staticmethod
     def _model_family(value: str) -> str:
         """按工作流/模型名称中的显式标记估算家族；不替代模型元数据验证。"""
         text = str(value or "").replace("\\", "/").casefold()
-        # anime 标记优先于文件名中可能出现的 Krea2 字样，避免把 Anime
-        # workflow 错筛成 Krea2；Anima 是独立家族，先于泛 anime token。
+        # anima 是 MiaoMiao 系的专属叫法，先认，避免被下面的 anime 规则吞掉。
         if "anima" in text:
             return "anima"
-        if re.search(r"noobai|illustrious|pony|novelai|waifu|anime|\bani[\s_-]*[0-9]", text):
+        has_anime = bool(ComfyUI._ANIME_MARKERS.search(text))
+        has_krea2 = bool(ComfyUI._KREA2_MARKERS.search(text))
+        if has_anime and has_krea2:
+            # 「Krea2 是产品线、Anime 是画风」：工作流名把风格写在前面（Anime_Krea2.json），
+            # 模型名把产品线写在前面（Krea2-krea2Anime_v15.safetensors），各认自己那段。
+            return "anime" if text.endswith(".json") else "krea2"
+        if has_anime:
             return "anime"
-        if re.search(r"krea[\s_-]*2|krea2", text):
+        if has_krea2:
             return "krea2"
         if "moss" in text:
             return "moss"
         if re.search(r"z[\s_-]*image|zimage", text):
             return "z-image"
+        for brand, pattern in ComfyUI._BRAND_MARKERS:
+            if pattern.search(text):
+                return brand
         if re.search(r"real\s*skin|realistic|real\s*photo|photoreal", text):
             return "realism"
         return "unknown"
@@ -223,10 +352,10 @@ class ComfyUI:
                 models.append({"node_id": str(node_id), "type": model_type, "name": name.strip()})
         return models
 
-    async def get_model_switch_context(self) -> dict:
-        """读取当前 workflow 加载器及 ComfyUI 对应节点公开的可选模型。"""
+    async def get_model_switch_context(self, workflow_file: str = None) -> dict:
+        """读取指定（缺省为当前）workflow 的加载器及 ComfyUI 公开的可选模型。"""
         try:
-            workflow = self._load_workflow()
+            workflow = self._load_workflow(workflow_file)
         except Exception as exc:
             return {"error": f"读取工作流失败：{exc}", "loaders": []}
         raw_loaders = []
@@ -239,11 +368,9 @@ class ComfyUI:
             input_key, model_type = spec
             inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
             current = str(inputs.get(input_key, "") or "")
-            # workflow 名称是选择兼容家族的主证据；模型名称仅作回退，避免
-            # 当前 checkpoint 偶然带有别的标签时把整个 workflow 候选列表带偏。
-            family = self._model_family(self.wf_filename)
-            if family == "unknown":
-                family = self._model_family(current)
+            # workflow 名称是唯一可靠的家族信号：名字看不出来时宁可不过滤，
+            # 也不要拿当前 checkpoint 的名字回退，否则会把其它家族的候选整片隐藏。
+            family = self._model_family(self._workflow_label(workflow_file))
             raw_loaders.append({
                 "node_id": str(node_id), "class_type": node.get("class_type"),
                 "title": str((node.get("_meta") or {}).get("title") or f"{model_type}加载器"),
@@ -282,20 +409,63 @@ class ComfyUI:
                         options.insert(0, current)
                     family = loader["family"]
                     if family == "unknown":
+                        # 陌生命名（别人家的工作流）：一个候选都不隐藏，只把与当前模型
+                        # 同目录的排到最前面 —— 目录结构比文件名更可靠，也不会误伤。
+                        accepted = None
                         filtered = list(options)
+                        current_dir = self._model_top_dir(current)
+                        if current_dir:
+                            filtered.sort(
+                                key=lambda name: 0 if self._model_top_dir(name) == current_dir else 1
+                            )
                     else:
-                        filtered = [name for name in options if self._model_family(name) == family]
+                        accepted = {family} | set(self._FAMILY_SIBLINGS.get(family, ()))
+                        filtered = [name for name in options if self._model_family(name) in accepted]
                         # Keep an unclassified current selection visible as a selectable fallback.
                         if current and current not in filtered and self._model_family(current) == "unknown":
                             filtered.insert(0, current)
                     loader["options"] = filtered
                     loader["all_options_count"] = len(options)
                     loader["filtered"] = family != "unknown"
+                    loader["family_group"] = sorted(accepted) if accepted else []
                     loader["unknown_count"] = sum(1 for name in options if self._model_family(name) == "unknown")
+                    loader["excluded_count"] = len(options) - len(filtered)
                 except Exception as exc:
                     loader["error"] = f"读取模型列表失败：{exc}"
                     loader["options"] = []
-        return {"workflow": self.wf_filename, "loaders": raw_loaders}
+        return {"workflow": self._workflow_label(workflow_file), "loaders": raw_loaders}
+
+    @classmethod
+    def _apply_model_override(cls, workflow: dict, override: dict) -> None:
+        """把「仅本次生成」的模型选择写进提交用的工作流副本，不改磁盘文件。"""
+        node_id = str((override or {}).get("node_id") or "")
+        model_name = str((override or {}).get("model_name") or "")
+        node = (workflow or {}).get(node_id)
+        if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+            raise ValueError(f"加载器节点 {node_id} 结构已变化，请重新选择模型")
+        spec = cls._model_loader_spec(node)
+        if not spec:
+            raise ValueError(f"节点 {node_id} 不是受支持的 Checkpoint/UNet 加载器")
+        node["inputs"][spec[0]] = model_name
+
+    async def resolve_model_override(self, workflow_file: str = None, node_id: str = "", model_name: str = ""):
+        """校验「仅本次生成」的模型选择，返回 (override, error)；都为空表示不覆盖。"""
+        node_id = str(node_id or "").strip()
+        model_name = str(model_name or "").strip()
+        if not node_id and not model_name:
+            return None, None
+        if not node_id or not model_name:
+            return None, "模型选择不完整：需要同时指定加载器节点与模型名"
+        context = await self.get_model_switch_context(workflow_file)
+        loader = next(
+            (item for item in context.get("loaders", []) if item["node_id"] == node_id), None
+        )
+        if not loader:
+            label = self._workflow_label(workflow_file)
+            return None, f"工作流 {label} 里没有加载器节点 {node_id}"
+        if model_name not in loader.get("options", []):
+            return None, f"{model_name} 不在该加载器的兼容候选里；请重新选择"
+        return {"node_id": node_id, "model_name": model_name, "input_key": loader["input_key"]}, None
 
     async def set_workflow_model(self, loader_node_id: str, model_name: str) -> tuple[bool, str]:
         """校验 ComfyUI 现有模型选项后，备份并更新当前 workflow 的单个加载器。"""
@@ -322,6 +492,11 @@ class ComfyUI:
             backup = backup_dir / f"{workflow_path.stem}.model-switch-{stamp}-{uuid.uuid4().hex[:8]}.json"
             import shutil
             shutil.copy2(workflow_path, backup)
+            prune_workflow_backups(
+                backup_dir,
+                getattr(self, "workflow_backup_keep", WORKFLOW_BACKUP_KEEP),
+                stem=workflow_path.stem,
+            )
             temporary = workflow_path.with_name(f".{workflow_path.name}.{uuid.uuid4().hex}.tmp")
             with open(temporary, "w", encoding="utf-8") as stream:
                 json.dump(workflow, stream, ensure_ascii=False, indent=2)
@@ -571,8 +746,9 @@ class ComfyUI:
 
         return base
 
-    def _get_lora_manifest_path(self) -> Path:
-        return self.workflow_path.parent / f"{self.workflow_path.stem}{LORA_MANIFEST_SUFFIX}"
+    def _get_lora_manifest_path(self, workflow_file: str = None) -> Path:
+        path = self._resolve_workflow_path(workflow_file)
+        return path.parent / f"{path.stem}{LORA_MANIFEST_SUFFIX}"
 
     def _find_lora_loader_nodes(self, workflow: dict):
         nodes = []
@@ -839,9 +1015,9 @@ class ComfyUI:
 
         return catalog
 
-    def get_lora_runtime_context(self) -> dict:
+    def get_lora_runtime_context(self, workflow_file: str = None) -> dict:
         cache_key = (
-            str(self.workflow_path),
+            str(self._resolve_workflow_path(workflow_file)),
             tuple(str(path) for path in self.lora_scan_roots),
         )
         now = time.monotonic()
@@ -853,14 +1029,14 @@ class ComfyUI:
             return self._lora_context_cache
 
         try:
-            workflow = self._load_workflow()
+            workflow = self._load_workflow(workflow_file)
         except Exception as e:
             logger.warning(f"[ComfyUI] failed to read workflow for LoRA context: {e}")
             return {
                 "supported": False,
                 "catalog": {},
                 "loader_node_ids": [],
-                "manifest_path": str(self._get_lora_manifest_path()),
+                "manifest_path": str(self._get_lora_manifest_path(workflow_file)),
             }
 
         extracted = self._extract_lora_catalog(workflow)
@@ -888,7 +1064,7 @@ class ComfyUI:
             "supported": bool(extracted["loader_node_ids"]),
             "catalog": sorted_catalog,
             "loader_node_ids": extracted["loader_node_ids"],
-            "manifest_path": str(self._get_lora_manifest_path()),
+            "manifest_path": str(self._get_lora_manifest_path(workflow_file)),
             "scan_roots": [str(path) for path in self.lora_scan_roots],
             "default_active_loras": default_active_loras,
         }
@@ -1003,11 +1179,11 @@ class ComfyUI:
 
         return "\n".join(lines).strip()
 
-    def resolve_lora_selections(self, selections) -> list:
+    def resolve_lora_selections(self, selections, workflow_file: str = None) -> list:
         if not selections:
             return []
 
-        context = self.get_lora_runtime_context()
+        context = self.get_lora_runtime_context(workflow_file)
         catalog = context.get("catalog", {})
         if not context.get("supported") or not catalog:
             return []
@@ -1273,10 +1449,20 @@ class ComfyUI:
 
         return applied
 
-    def _load_workflow(self):
-        if not self.workflow_path.exists():
-            raise FileNotFoundError(f"工作流文件不存在: {self.workflow_path}")
-        with open(self.workflow_path, "r", encoding="utf-8") as f:
+    def _resolve_workflow_path(self, workflow_file: str = None) -> Path:
+        """解析工作流路径；workflow_file 为空时用全局当前工作流。"""
+        name = str(workflow_file or "").strip()
+        if not name:
+            return self.workflow_path
+        if "/" in name or "\\" in name or ".." in name:
+            raise ValueError(f"工作流文件名非法: {name}")
+        return self.workflow_dir / name
+
+    def _load_workflow(self, workflow_file: str = None):
+        path = self._resolve_workflow_path(workflow_file)
+        if not path.exists():
+            raise FileNotFoundError(f"工作流文件不存在: {path}")
+        with open(path, "r", encoding="utf-8") as f:
             return json.load(f)
 
     @staticmethod
@@ -1413,12 +1599,13 @@ class ComfyUI:
         node = workflow.get(str(node_id)) if node_id else None
         return isinstance(node, dict) and node.get("class_type") in ("SaveImage", "PreviewImage")
 
-    def _ensure_node_ids(self, workflow):
+    def _ensure_node_ids(self, workflow, workflow_file: str = None):
         """Fix a stale or wrong-kind positive/output id.
 
         负面节点 ID 尊重用户配置：非空时永不自动改写，只有配置为空时才补一个参考值。
         """
         detected = self._detect_node_ids(workflow)
+        label = self._workflow_label(workflow_file)
         changes = []
 
         if not self._is_positive_text_node(workflow, self.input_id):
@@ -1438,7 +1625,7 @@ class ComfyUI:
         if not self.neg_node_id and self._has_text_input(workflow, detected.get("neg")):
             self.neg_node_id = detected["neg"]
             logger.info(
-                f"[ComfyUI] 未配置负面节点，工作流 {self.wf_filename} 自动识别为 {self.neg_node_id}"
+                f"[ComfyUI] 未配置负面节点，工作流 {label} 自动识别为 {self.neg_node_id}"
             )
 
         if not self._is_output_node(workflow, self.output_id) and self._is_output_node(workflow, detected.get("output")):
@@ -1447,7 +1634,7 @@ class ComfyUI:
 
         if changes:
             logger.warning(
-                f"[ComfyUI] 配置的节点 ID 不适用于工作流 {self.wf_filename}，已自动识别: "
+                f"[ComfyUI] 配置的节点 ID 不适用于工作流 {label}，已自动识别: "
                 + ", ".join(changes)
             )
         return bool(changes)
@@ -1523,13 +1710,62 @@ class ComfyUI:
             return prompt, []
         return ", ".join(kept), removed
 
-    def _inject_params(self, workflow, prompt, lora_selections=None, write_prompt=True, apply_lora_selections=False):
+    def _workflow_label(self, workflow_file: str = None) -> str:
+        """日志用的工作流名：显式指定时取该文件名，否则取全局当前工作流。"""
+        name = str(workflow_file or "").strip()
+        if not name:
+            return self.wf_filename
+        try:
+            return self._resolve_workflow_path(name).name
+        except ValueError:
+            return name
+
+    def _inject_params(
+        self,
+        workflow,
+        prompt,
+        lora_selections=None,
+        write_prompt=True,
+        apply_lora_selections=False,
+        workflow_file: str = None,
+    ):
+        """注入提示词/步数/种子，并返回本次实际使用的 (input, neg, output) 节点 ID。
+
+        显式传入 ``workflow_file`` 时，自动识别出的节点 ID 只在本调用内生效，
+        调用结束后恢复实例原值 —— 这样页面级图生图换用别的工作流不会污染
+        文生图正在使用的节点配置。
+        """
+        isolated = bool(str(workflow_file or "").strip())
+        saved = (self.input_id, self.neg_node_id, self.output_id)
+        try:
+            self._inject_params_impl(
+                workflow,
+                prompt,
+                lora_selections,
+                write_prompt,
+                apply_lora_selections,
+                workflow_file,
+            )
+            return (self.input_id, self.neg_node_id, self.output_id)
+        finally:
+            if isolated:
+                self.input_id, self.neg_node_id, self.output_id = saved
+
+    def _inject_params_impl(
+        self,
+        workflow,
+        prompt,
+        lora_selections=None,
+        write_prompt=True,
+        apply_lora_selections=False,
+        workflow_file: str = None,
+    ):
         """Inject prompt, optional LoRA selections, steps overrides, and seeds into workflow."""
         if not write_prompt:
             # 原生图生图工作流：只刷新种子与步数覆盖，绝不改写工作流自带的提示词。
             prompt = None
             lora_selections = None
-        self._ensure_node_ids(workflow)
+        self._ensure_node_ids(workflow, workflow_file)
         prompt, removed_negative = self._strip_negative_tags(workflow, prompt)
         if removed_negative:
             logger.info(
@@ -1540,7 +1776,7 @@ class ComfyUI:
             node = workflow.get(self.input_id)
             if not node:
                 message = (
-                    f"工作流 {self.wf_filename} 中没有输入节点 {self.input_id}；"
+                    f"工作流 {self._workflow_label(workflow_file)} 中没有输入节点 {self.input_id}；"
                     "请检查插件配置里的 input_node_id（正向提示词节点），或把工作流改成 API 格式"
                 )
                 logger.error(f"critical: {message}")
@@ -1584,7 +1820,7 @@ class ComfyUI:
             else:
                 logger.info("[ComfyUI] LoRA selections detected, but no compatible LoRA stack node was found")
 
-        overrides = self._load_steps_override()
+        overrides = self._load_steps_override(workflow_file)
         if overrides:
             count = self._apply_steps_override(workflow, overrides)
             if count > 0:
@@ -1623,11 +1859,12 @@ class ComfyUI:
             f"[ComfyUI] base seed: {base_seed}, updated {ks_count} seed/noise_seed inputs"
         )
 
-    def _load_steps_override(self) -> dict:
+    def _load_steps_override(self, workflow_file: str = None) -> dict:
         """Load steps override sidecar for the current workflow."""
         try:
-            stem = self.workflow_path.stem
-            sidecar = self.workflow_path.parent / f"{stem}.steps.json"
+            path = self._resolve_workflow_path(workflow_file)
+            stem = path.stem
+            sidecar = path.parent / f"{stem}.steps.json"
 
             if not sidecar.exists():
                 return {}
@@ -1864,19 +2101,47 @@ class ComfyUI:
         except Exception as e:
             return None, f"上传图片报错: {e}"
 
-    async def generate_img2img(self, prompt, image_path, denoise=0.55, lora_selections=None, return_metadata=False):
-        """Generate with an input image and optionally return model metadata."""
+    async def generate_img2img(
+        self,
+        prompt,
+        image_path,
+        denoise=0.55,
+        lora_selections=None,
+        return_metadata=False,
+        workflow_file: str = None,
+        model_override: dict = None,
+    ):
+        """Generate with an input image and optionally return model metadata.
+
+        ``workflow_file`` 为空时沿用全局当前工作流（QQ 指令与既有调用方零改动）；
+        WebUI 图生图页可以传自己的文件名，不影响文生图正在用的工作流。
+        ``model_override`` 形如 {"node_id": "2", "model_name": "x.safetensors"}，
+        只改本次提交用的工作流副本，不写回文件。
+        """
         metadata = {"models": []}
+        resolved_wf = None
+        try:
+            resolved_wf = self._resolve_workflow_path(workflow_file)
+        except ValueError as e:
+            return (None, str(e), metadata) if return_metadata else (None, str(e))
+        metadata["workflow"] = resolved_wf.name
 
         def _result(image, error):
             return (image, error, metadata) if return_metadata else (image, error)
 
         try:
-            workflow = self._load_workflow()
+            workflow = self._load_workflow(workflow_file)
         except Exception as e:
             return _result(None, str(e))
+        if model_override:
+            try:
+                self._apply_model_override(workflow, model_override)
+            except ValueError as exc:
+                return _result(None, str(exc))
+            metadata["model_override"] = dict(model_override)
 
         native_image_id = self._find_native_image_node(workflow)
+        effective_output_id = self.output_id
         upload_src, upscale_tmp = image_path, None
         if not native_image_id:
             upload_src, upscale_tmp = self._prepare_img2img_input(image_path, workflow)
@@ -1898,14 +2163,20 @@ class ComfyUI:
             if str(prompt or "").strip():
                 logger.info(f"[ComfyUI] 原生图生图工作流，忽略用户描述: {(prompt or '')[:60]}")
             logger.info(f"[ComfyUI] img2img: 原生模式，图片填入 LoadImage 节点 {native_image_id}")
-            self._inject_params(workflow, None, None, write_prompt=False)
+            _, _, effective_output_id = self._inject_params(
+                workflow, None, None, write_prompt=False, workflow_file=workflow_file
+            )
         else:
-            resolved_loras = self.resolve_lora_selections(lora_selections) if self.lora_control_enabled else []
+            resolved_loras = (
+                self.resolve_lora_selections(lora_selections, workflow_file) if self.lora_control_enabled else []
+            )
             prompt, injected_hints = self._inject_selected_lora_prompt_hints(str(prompt or ""), resolved_loras)
             if injected_hints:
                 logger.info(f"[ComfyUI] injected LoRA prompt hints: {', '.join(injected_hints)}")
             try:
-                self._inject_params(workflow, prompt, resolved_loras)
+                _, _, effective_output_id = self._inject_params(
+                    workflow, prompt, resolved_loras, workflow_file=workflow_file
+                )
             except ValueError as exc:
                 return _result(None, str(exc))
 
@@ -1950,8 +2221,8 @@ class ComfyUI:
                     outputs = entry.get("outputs", {})
                     img_info = None
 
-                    if self.output_id and self.output_id in outputs:
-                        imgs = outputs[self.output_id].get("images", [])
+                    if effective_output_id and effective_output_id in outputs:
+                        imgs = outputs[effective_output_id].get("images", [])
                         if imgs:
                             img_info = imgs[0]
 
@@ -2147,3 +2418,212 @@ class ComfyUI:
                     return _result(None, "工作流执行完成，但未找到输出图片")
 
             return _result(None, f"生成超时（已等待 {self.gen_timeout} 秒仍未完成，可在插件配置 workflow_settings.timeout_seconds 调大）")
+
+    # ------------------------------------------------------------------
+    # 图片反推 tag（image -> danbooru tags）
+    # ------------------------------------------------------------------
+    TAG_REVERSE_CLASSIFIER = "DanbooruTagClassifier"
+    TAG_REVERSE_TAGGER = "WD14TaggerPlus"
+    # API 模式下这些节点会永久等待前端点「继续」，提交前必须剪掉
+    TAG_REVERSE_PAUSE_CLASSES = ("DanbooruTextPassthrough",)
+    TAG_REVERSE_CATEGORIES = (
+        ("all", "全部标签", 0),
+        ("quality", "质量/元标签", 1),
+        ("count", "计数标签", 2),
+        ("character", "角色标签", 3),
+        ("series", "系列标签", 4),
+        ("artist", "画师标签", 5),
+        ("body", "身体特征标签", 6),
+        ("clothing", "服装标签", 7),
+        ("pose", "姿势标签", 8),
+        ("expression", "表情标签", 9),
+        ("background", "背景标签", 10),
+        ("accessory", "配饰标签", 11),
+        ("other", "其他标签", 12),
+        ("uncategorized", "未分类标签", 13),
+    )
+
+    @staticmethod
+    def _find_first_node_id(workflow, class_type):
+        for node_id, node in workflow.items():
+            if isinstance(node, dict) and str(node.get("class_type", "")) == str(class_type):
+                return str(node_id)
+        return None
+
+    def _collect_pause_node_ids(self, workflow):
+        ids = []
+        for node_id, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            if str(node.get("class_type", "")) in self.TAG_REVERSE_PAUSE_CLASSES:
+                ids.append(str(node_id))
+        return ids
+
+    @staticmethod
+    def _prune_dependent_nodes(workflow, root_ids):
+        """删掉 root_ids，并递归删掉所有直接或间接依赖它们的节点。"""
+        removed = {str(x) for x in root_ids if str(x) in workflow}
+        changed = True
+        while changed:
+            changed = False
+            for node_id, node in list(workflow.items()):
+                if node_id in removed or not isinstance(node, dict):
+                    continue
+                inputs = node.get("inputs")
+                if not isinstance(inputs, dict):
+                    continue
+                for value in inputs.values():
+                    ref = ComfyUI._ref_node_id(value)
+                    if ref is not None and str(ref) in removed:
+                        removed.add(node_id)
+                        changed = True
+                        break
+        for node_id in removed:
+            workflow.pop(node_id, None)
+        return sorted(removed)
+
+    def _tag_reverse_plan(self, workflow, classifier_id):
+        """按工作流实际节点决定要抓取哪些输出通道，返回 (plan, error)。"""
+        if classifier_id:
+            plan = [
+                (f"comfybot_tagcat_{index}", key, label, index)
+                for key, label, index in self.TAG_REVERSE_CATEGORIES
+            ]
+            return plan, None
+        tagger_id = self._find_first_node_id(workflow, self.TAG_REVERSE_TAGGER)
+        if not tagger_id:
+            return [], "反推工作流里没有 WD14TaggerPlus 或 DanbooruTagClassifier 节点"
+        return [("comfybot_tagcat_0", "all", "全部标签", 0)], None
+
+    @staticmethod
+    def _parse_tagcat_outputs(outputs, plan):
+        categories = []
+        for node_id, key, label in plan:
+            out = outputs.get(node_id) or {}
+            text = ""
+            values = out.get("text") if isinstance(out, dict) else None
+            if isinstance(values, list) and values:
+                text = str(values[0] or "")
+            elif isinstance(values, str):
+                text = values
+            tags = [t.strip() for t in re.split(r",\s*", text) if t.strip()]
+            categories.append({"key": key, "label": label, "tags": tags, "text": text.strip()})
+        return categories
+
+    async def generate_tag_reverse(self, image_path, workflow_file=None, enable_api_query=None, timeout_seconds=None):
+        """对一张本地图片跑反推工作流，返回按类别分好的 tag。
+
+        返回 (payload, error)；payload 含 workflow/image/prompt_id/elapsed/removed_nodes/categories/tags。
+        """
+        wf_name = str(workflow_file or self.tag_reverse_workflow or "wd_reverse_api.json").strip()
+        wf_path = self.workflow_dir / wf_name
+        if not wf_path.exists():
+            return (None, f"反推工作流不存在: {wf_path}")
+        try:
+            with open(wf_path, "r", encoding="utf-8") as f:
+                workflow = json.load(f)
+        except Exception as e:
+            return (None, f"读取反推工作流失败: {e}")
+        if not isinstance(workflow, dict) or not workflow:
+            return (None, "反推工作流内容为空或不是 API 格式 JSON")
+
+        image_node_id = self._find_first_node_id(workflow, "LoadImage")
+        if not image_node_id:
+            return (None, "反推工作流里没有 LoadImage 节点，无法接收图片")
+
+        start = time.monotonic()
+        server_name, up_err = await self.upload_image(str(image_path))
+        if up_err or not server_name:
+            return (None, up_err or "上传图片失败")
+        workflow[image_node_id].setdefault("inputs", {})["image"] = server_name
+
+        classifier_id = self._find_first_node_id(workflow, self.TAG_REVERSE_CLASSIFIER)
+        if classifier_id:
+            node_inputs = workflow[classifier_id].setdefault("inputs", {})
+            api_query = self.tag_reverse_enable_api_query if enable_api_query is None else bool(enable_api_query)
+            node_inputs["启用API查询"] = bool(api_query)
+            node_inputs.setdefault("使用本地数据库", True)
+            node_inputs.setdefault("分类模式", "D站模式")
+
+        removed = self._prune_dependent_nodes(workflow, self._collect_pause_node_ids(workflow))
+        if removed:
+            logger.info(f"[ComfyUI] 反推已剪掉暂停节点及其下游: {', '.join(removed)}")
+
+        plan, plan_err = self._tag_reverse_plan(workflow, classifier_id)
+        if plan_err:
+            return (None, plan_err)
+
+        source_id = classifier_id or self._find_first_node_id(workflow, self.TAG_REVERSE_TAGGER)
+        parsed_plan = []
+        for node_id, key, label, index in plan:
+            workflow[node_id] = {
+                "inputs": {"source": [source_id, int(index)]},
+                "class_type": "PreviewAny",
+                "_meta": {"title": f"TAGCAT::{label}"},
+            }
+            parsed_plan.append((node_id, key, label))
+
+        limit = float(timeout_seconds or self.tag_reverse_timeout or self.gen_timeout)
+        client_id = str(random.randint(100000, 999999))
+        async with aiohttp.ClientSession() as session:
+            payload = {"prompt": workflow, "client_id": client_id}
+            try:
+                async with session.post(f"{self.url}/prompt", json=payload) as resp:
+                    body = await resp.text()
+                    if resp.status != 200:
+                        return (None, f"提交反推任务失败: HTTP {resp.status} {body[:200]}")
+                    try:
+                        res_json = json.loads(body)
+                    except Exception:
+                        return (None, f"提交反推任务失败: 返回内容无法解析 {body[:200]}")
+            except Exception as e:
+                return (None, f"请求报错: {e}")
+
+            prompt_id = res_json.get("prompt_id")
+            if not prompt_id:
+                node_errors = res_json.get("node_errors") or {}
+                if node_errors:
+                    return (None, f"反推工作流校验失败: {str(node_errors)[:400]}")
+                return (None, f"提交反推任务失败: 未返回 prompt_id {str(res_json)[:200]}")
+
+            deadline = time.monotonic() + limit
+            while time.monotonic() < deadline:
+                await asyncio.sleep(1)
+                try:
+                    async with session.get(f"{self.url}/history/{prompt_id}") as h_resp:
+                        if h_resp.status != 200:
+                            continue
+                        history = await h_resp.json()
+                except Exception:
+                    continue
+
+                if prompt_id in history:
+                    entry = history[prompt_id] or {}
+                    status = entry.get("status") or {}
+                    if status.get("status_str") == "error":
+                        return (None, f"反推执行失败: {status.get('messages') or '未知错误'}")
+                    outputs = entry.get("outputs", {}) or {}
+                    categories = self._parse_tagcat_outputs(outputs, parsed_plan)
+                    if not any(item["tags"] for item in categories):
+                        for node_out in outputs.values():
+                            values = node_out.get("text") if isinstance(node_out, dict) else None
+                            if isinstance(values, list) and values:
+                                raw = str(values[0] or "")
+                                categories = [{
+                                    "key": "all",
+                                    "label": "全部标签",
+                                    "tags": [t.strip() for t in re.split(r",\s*", raw) if t.strip()],
+                                    "text": raw.strip(),
+                                }]
+                                break
+                    return ({
+                        "workflow": wf_name,
+                        "image": server_name,
+                        "prompt_id": prompt_id,
+                        "elapsed": round(time.monotonic() - start, 2),
+                        "removed_nodes": removed,
+                        "categories": categories,
+                        "tags": categories[0]["tags"] if categories else [],
+                    }, None)
+
+            return (None, f"反推超时（已等待 {int(limit)} 秒仍未完成）")

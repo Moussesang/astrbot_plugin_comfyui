@@ -8,6 +8,8 @@ import shutil
 import asyncio
 import copy
 import math
+import io
+import base64
 from pathlib import Path
 from astrbot.api.event import filter, AstrMessageEvent, MessageEventResult
 from astrbot.api.star import Context, Star, register
@@ -291,10 +293,11 @@ class ComfyUIPlugin(Star):
             if not workflow_dir.exists():
                 return
 
-            # 排除 .steps.json 文件
+            # 排除 .steps.json 等辅助文件，以及反推类工作流
             files = sorted([
                 f.name for f in workflow_dir.glob("*.json")
                 if not self._is_workflow_aux_file(f.name)
+                and not self._is_tag_reverse_workflow(f.name)
             ])
         
             if not files:
@@ -576,8 +579,48 @@ class ComfyUIPlugin(Star):
     # 因此默认不参与 /comfy_ls 与 /comfy_use 的编号。
     _BUILTIN_WORKFLOW_FILES = frozenset({"workflow_api.json"})
 
+    # 反推类工作流：含 WD14 打标 / 标签分类节点、且没有采样节点的 JSON
+    # 只用于「反推」页，不参与文生图 / 图生图的工作流切换与配置下拉。
+    _TAG_REVERSE_NODE_CLASSES = frozenset({"WD14TaggerPlus", "DanbooruTagClassifier"})
+
+    def _is_tag_reverse_workflow(self, filename: str) -> bool:
+        """判断工作流是否为反推类（带反推节点且不含采样节点），结果按 mtime/size 缓存。"""
+        path = self.workflow_dir / filename
+        try:
+            stat = path.stat()
+        except OSError:
+            return False
+        cache = getattr(self, "_tag_reverse_scan_cache", None)
+        if cache is None:
+            cache = {}
+            self._tag_reverse_scan_cache = cache
+        signature = (stat.st_mtime_ns, stat.st_size)
+        cached = cache.get(filename)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+        flag = False
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                workflow = json.load(f)
+            if isinstance(workflow, dict):
+                has_reverse = False
+                has_sampler = False
+                for node in workflow.values():
+                    if not isinstance(node, dict):
+                        continue
+                    class_type = str(node.get("class_type", ""))
+                    if class_type in self._TAG_REVERSE_NODE_CLASSES:
+                        has_reverse = True
+                    elif "Sampler" in class_type:
+                        has_sampler = True
+                flag = has_reverse and not has_sampler
+        except Exception:
+            flag = False
+        cache[filename] = (signature, flag)
+        return flag
+
     def _selectable_workflow_names(self) -> list:
-        """可编号选择的工作流文件名（排除辅助文件与插件自带模板）。"""
+        """可编号选择的工作流文件名（排除辅助文件、插件自带模板与反推类工作流）。"""
         if not self.workflow_dir.exists():
             return []
         return sorted(
@@ -585,6 +628,7 @@ class ComfyUIPlugin(Star):
             for f in self.workflow_dir.glob("*.json")
             if not self._is_workflow_aux_file(f.name)
             and f.name.casefold() not in self._BUILTIN_WORKFLOW_FILES
+            and not self._is_tag_reverse_workflow(f.name)
         )
 
     def _strip_comfy_control_tags(self, text: str, remove_think: bool = False) -> str:
@@ -1558,6 +1602,9 @@ class ComfyUIPlugin(Star):
             ("page/workflow-size", self.page_workflow_size, ["GET"], "ComfyUI 工作流分辨率"),
             ("page/set-workflow-size", self.page_set_workflow_size, ["POST"], "ComfyUI 修改工作流分辨率"),
             ("page/delete", self.page_delete, ["POST"], "ComfyUI 删除出图记录"),
+            ("page/tag-reverse", self.page_tag_reverse, ["POST"], "ComfyUI 图片反推 tag"),
+            ("page/img2img", self.page_img2img, ["POST"], "ComfyUI WebUI 图生图"),
+            ("page/tag-reverse-info", self.page_tag_reverse_info, ["GET"], "ComfyUI 反推工作流信息"),
         )
         plugin_name = getattr(self, "plugin_name", None) or "astrbot_plugin_comfyui"
         for endpoint, handler, methods, description in routes:
@@ -1630,13 +1677,13 @@ class ComfyUIPlugin(Star):
         return list(latest.values())
 
     async def _record_generation(self, filename: str, prompt: str, source: str,
-                                 lora_selections=None, event=None, models=None):
+                                 lora_selections=None, event=None, models=None, workflow=None):
         """成功出图后追加一条出图历史（异步，不阻塞主流程）"""
         entry = {
             "file": filename,
             "ts": int(time.time()),
             "prompt": str(prompt or ""),
-            "workflow": getattr(getattr(self, "api", None), "wf_filename", "") or "",
+            "workflow": str(workflow or "") or (getattr(getattr(self, "api", None), "wf_filename", "") or ""),
             "width": getattr(getattr(self, "api", None), "width", None),
             "height": getattr(getattr(self, "api", None), "height", None),
             "loras": [str(x) for x in (lora_selections or []) if str(x).strip()] if isinstance(lora_selections, (list, tuple, set)) else [],
@@ -1871,7 +1918,11 @@ class ComfyUIPlugin(Star):
         api = getattr(self, "api", None)
         if not api:
             return {"status": "error", "message": "ComfyUI API 未初始化"}
-        context = await api.get_model_switch_context()
+        params = await self._page_params()
+        workflow_file, wf_err = self._page_img2img_workflow(params.get("workflow"), api)
+        if wf_err:
+            return {"status": "error", "message": wf_err}
+        context = await api.get_model_switch_context(workflow_file or None)
         if not context.get("loaders"):
             return {"status": "error", "message": context.get("error", "当前工作流没有模型加载器"), "data": context}
         return {"status": "ok", "data": context}
@@ -1900,16 +1951,24 @@ class ComfyUIPlugin(Star):
         api = getattr(self, "api", None)
         if not api:
             return {"status": "error", "message": "ComfyUI API 未初始化"}
+        params = await self._page_params()
+        raw_wf = str(params.get("workflow") or "").strip()
+        workflow_file = None
+        if raw_wf:
+            workflow_file, wf_err = self._page_img2img_workflow(raw_wf, api)
+            if wf_err:
+                return {"status": "error", "message": wf_err}
         strength_min = float(getattr(api, "lora_strength_min", 0.0))
         strength_max = float(getattr(api, "lora_strength_max", 1.5))
         try:
             # Catalog discovery is independent of the legacy LLM tag-control toggle;
             # the WebUI exposes explicit, one-generation selections.
-            context = await asyncio.to_thread(api.get_lora_runtime_context)
+            context = await asyncio.to_thread(api.get_lora_runtime_context, workflow_file)
         except Exception as exc:
             return {"status": "error", "message": f"读取 LoRA 列表失败：{exc}"}
+        wf_label = workflow_file or api.wf_filename
         if not context.get("supported"):
-            return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": bool(self.lora_control_enabled), "supported": False, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": []}}
+            return {"status": "ok", "data": {"workflow": wf_label, "enabled": bool(self.lora_control_enabled), "supported": False, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": []}}
         catalog = []
         for name, item in (context.get("catalog") or {}).items():
             catalog.append({
@@ -1922,7 +1981,7 @@ class ComfyUIPlugin(Star):
                 "trigger_options": [str(x) for x in item.get("trigger_options", []) if str(x).strip()],
                 "tags": [str(x) for x in item.get("tags", []) if str(x).strip()],
             })
-        return {"status": "ok", "data": {"workflow": api.wf_filename, "enabled": bool(self.lora_control_enabled), "supported": True, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": catalog}}
+        return {"status": "ok", "data": {"workflow": wf_label, "enabled": bool(self.lora_control_enabled), "supported": True, "max_lora_count": api.max_lora_count, "strength_min": strength_min, "strength_max": strength_max, "items": catalog}}
 
     async def page_generate(self):
         body = await self._page_body()
@@ -2137,10 +2196,15 @@ class ComfyUIPlugin(Star):
             return {"status": "error", "message": "工作流中没有可识别的尺寸节点（Latent/params 宽高）"}
         backup_path = None
         try:
-            backup_dir = Path(api.data_dir) / "workflow_backups"
+            from .comfyui_api import prune_workflow_backups
+            backup_root = Path(getattr(api, "workflow_dir", Path(api.data_dir) / "workflow"))
+            backup_dir = backup_root / "workflow_backups"
             backup_dir.mkdir(parents=True, exist_ok=True)
-            backup_path = backup_dir / f"{Path(path).stem}.{int(time.time())}.json"
+            backup_path = backup_dir / f"{Path(path).stem}.{int(time.time())}-{uuid.uuid4().hex[:8]}.json"
             backup_path.write_text(json.dumps(workflow, ensure_ascii=False, indent=2), encoding="utf-8")
+            prune_workflow_backups(
+                backup_dir, getattr(api, "workflow_backup_keep", 20), stem=Path(path).stem
+            )
         except Exception as e:
             logger.warning(f"[ComfyUI] 备份工作流失败: {e}")
         updated = api._apply_size_override(workflow, width, height)
@@ -2202,6 +2266,429 @@ class ComfyUIPlugin(Star):
         except Exception as e:
             logger.warning(f"[ComfyUI] 清理出图历史失败: {e}")
         return {"status": "ok", "data": {"deleted": file}}
+
+    # ------------------------------------------------------------------
+    # 视图页：反推 tag / 图生图
+    # ------------------------------------------------------------------
+    _PAGE_IMAGE_MAX_BYTES = 32 * 1024 * 1024
+
+    _PAGE_TEMP_IMAGE_TAGS = ("tag_reverse_input_", "img2img_input_")
+
+    @classmethod
+    def _page_is_temp_image(cls, path) -> bool:
+        """判断路径是否为 _page_decode_image 生成的临时上传图（避免误删历史原图）。"""
+        try:
+            name = Path(str(path)).name
+        except Exception:
+            return False
+        return any(name.startswith(prefix) for prefix in cls._PAGE_TEMP_IMAGE_TAGS)
+
+    def _page_decode_image(self, body: dict, tag: str) -> "tuple[Path | None, str]":
+        """把页面传来的图片落成临时文件：支持 output 历史文件名或 base64 data URL。"""
+        file = str(body.get("file") or "").strip()
+        if file:
+            path = self._safe_output_image(file)
+            if path is None:
+                return None, "图片不存在"
+            return path, ""
+        raw = body.get("image")
+        if not isinstance(raw, str) or not raw.strip():
+            return None, "请先选择要处理的图片"
+        data = raw.strip()
+        if data.startswith("data:"):
+            comma = data.find(",")
+            if comma < 0:
+                return None, "图片数据格式无效"
+            data = data[comma + 1:]
+        try:
+            blob = base64.b64decode(data, validate=False)
+        except Exception as e:
+            return None, f"图片解码失败: {str(e)[:80]}"
+        if not blob:
+            return None, "图片数据为空"
+        if len(blob) > self._PAGE_IMAGE_MAX_BYTES:
+            return None, "图片过大（上限 32MB）"
+        target = self.data_dir / f"{tag}_{uuid.uuid4().hex}.png"
+        try:
+            if HAS_PIL:
+                with PILImage.open(io.BytesIO(blob)) as im:
+                    im = im.convert("RGB")
+                    w, h = im.size
+                    max_side = max(w, h)
+                    if max_side > 1536:
+                        scale = 1536 / max_side
+                        im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), PILImage.LANCZOS)
+                    im.save(target, "PNG")
+            else:
+                with open(target, "wb") as fp:
+                    fp.write(blob)
+        except Exception as e:
+            return None, f"图片处理失败: {str(e)[:80]}"
+        return target, ""
+
+    def _page_validate_loras(self, body: dict, api, workflow_file: str = None) -> "tuple[list | None, str]":
+        """校验页面提交的 LoRA 选择，返回 (selections, error)。"""
+        raw_loras = body.get("loras") or []
+        clear_defaults = body.get("clear_defaults", False)
+        if not isinstance(raw_loras, list) or not isinstance(clear_defaults, bool):
+            return None, "LoRA 选择格式无效"
+        max_loras = max(0, int(getattr(api, "max_lora_count", 4) or 0))
+        if len(raw_loras) > max_loras:
+            return None, f"最多选择 {max_loras} 个 LoRA"
+        if not raw_loras and not clear_defaults:
+            return [], ""
+        context = api.get_lora_runtime_context(workflow_file)
+        catalog = context.get("catalog", {})
+        lookup = api._build_lora_lookup(catalog)
+        try:
+            strength_min = float(api.lora_strength_min)
+            strength_max = float(api.lora_strength_max)
+        except (TypeError, ValueError, AttributeError):
+            strength_min, strength_max = -2.0, 2.0
+        if strength_min > strength_max:
+            strength_min, strength_max = strength_max, strength_min
+        selections = []
+        seen = set()
+        for raw in raw_loras:
+            if not isinstance(raw, dict):
+                return None, "LoRA 参数格式无效"
+            name = raw.get("name")
+            if not isinstance(name, str) or not name.strip():
+                return None, "LoRA 名称无效"
+            name = name.strip()
+            key = lookup.get(api._normalize_lora_key(name))
+            if not key:
+                return None, f"LoRA 不在当前工作流目录中：{name[:80]}"
+            if key in seen:
+                return None, f"重复选择 LoRA：{name[:80]}"
+            seen.add(key)
+            item = catalog[key]
+            try:
+                strength = float(raw.get("strength", item.get("default_strength", 1.0)))
+                clip = float(raw.get("clip_strength", item.get("default_clip_strength", strength)))
+            except (TypeError, ValueError):
+                return None, f"LoRA 权重必须是数字：{name[:80]}"
+            if not (math.isfinite(strength) and math.isfinite(clip)):
+                return None, f"LoRA 权重必须为有限数值：{name[:80]}"
+            if not (strength_min <= strength <= strength_max and strength_min <= clip <= strength_max):
+                return None, f"LoRA 权重范围为 {strength_min:g}..{strength_max:g}：{name[:80]}"
+            trigger_indexes = raw.get("trigger_indexes", [])
+            if not isinstance(trigger_indexes, list):
+                return None, f"LoRA 触发词选择格式无效：{name[:80]}"
+            valid_indexes = set(range(1, len(item.get("trigger_options", [])) + 1))
+            if any(isinstance(i, bool) or not isinstance(i, int) or i not in valid_indexes for i in trigger_indexes):
+                return None, f"LoRA 触发词序号无效：{name[:80]}"
+            if len(set(trigger_indexes)) != len(trigger_indexes):
+                return None, f"LoRA 触发词重复：{name[:80]}"
+            selections.append({"name": name, "strength": strength, "clip_strength": clip, "trigger_indexes": trigger_indexes})
+        if selections and not context.get("supported"):
+            return None, "当前工作流没有可应用 LoRA 的加载器"
+        if context.get("supported"):
+            selections.insert(0, {"name": "!clear_defaults", "control": "clear_defaults"})
+        return selections, ""
+
+    @staticmethod
+    def _page_task_snapshot(task: dict) -> dict:
+        return {k: v for k, v in task.items() if k != "owner"}
+
+    async def page_tag_reverse(self):
+        """启动一次反推任务，结果通过 page/generation-status 轮询。"""
+        body = await self._page_body()
+        identity = self._plugin_page_identity()
+        if not identity:
+            return {"status": "error", "message": "未能确认当前 Dashboard 用户"}
+        if self.lockdown and identity not in self.admin_user_ids:
+            return {"status": "error", "message": "🔒 功能全局锁定，仅超级管理员可用"}
+        api = getattr(self, "api", None)
+        if not api:
+            return {"status": "error", "message": "ComfyUI API 未初始化"}
+        source_path, err = self._page_decode_image(body, "tag_reverse_input")
+        if err:
+            return {"status": "error", "message": err}
+        workflow_file = str(body.get("workflow") or "").strip() or None
+        api_query = body.get("api_query")
+        if api_query is not None and not isinstance(api_query, bool):
+            return {"status": "error", "message": "在线查询开关格式无效"}
+        task_id = uuid.uuid4().hex
+        self._page_generation_tasks[task_id] = {
+            "owner": identity, "kind": "tag_reverse", "status": "queued",
+            "created_at": time.time(), "message": "已加入反推队列",
+        }
+        asyncio.create_task(
+            self._run_page_tag_reverse(task_id, identity, source_path, workflow_file, api_query)
+        )
+        return {"status": "ok", "data": {"task_id": task_id, "status": "queued", "message": "已加入反推队列"}}
+
+    async def _run_page_tag_reverse(self, task_id, identity, source_path, workflow_file, api_query):
+        task = self._page_generation_tasks.get(task_id)
+        if not task:
+            return
+        task.update(status="running", message="正在反推…")
+        try:
+            payload, error = await self.api.generate_tag_reverse(
+                str(source_path), workflow_file=workflow_file, enable_api_query=api_query
+            )
+            if error or not payload:
+                task.update(status="failed", message=f"反推失败：{error}")
+                return
+            task.update(
+                status="completed",
+                message="反推完成",
+                categories=payload.get("categories", []),
+                tags=payload.get("tags", []),
+                elapsed=payload.get("elapsed"),
+                workflow=payload.get("workflow"),
+                removed_nodes=payload.get("removed_nodes", []),
+            )
+            logger.info(f"[ComfyUI] WebUI 反推完成 user={identity} tags={len(payload.get('tags', []))}")
+        except Exception as exc:
+            logger.exception(f"[ComfyUI] WebUI 反推失败 task={task_id}: {exc}")
+            task.update(status="failed", message=f"反推失败：{str(exc)[:180]}")
+        finally:
+            finished_at = time.time()
+            task["finished_at"] = finished_at
+            try:
+                if source_path and self._page_is_temp_image(source_path):
+                    Path(source_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            for old_id, old in list(self._page_generation_tasks.items()):
+                if old_id != task_id and finished_at - float(old.get("created_at", finished_at)) > 3600:
+                    self._page_generation_tasks.pop(old_id, None)
+
+    async def page_img2img(self):
+        """启动一次 WebUI 图生图任务。"""
+        body = await self._page_body()
+        identity = self._plugin_page_identity()
+        if not identity:
+            return {"status": "error", "message": "未能确认当前 Dashboard 用户"}
+        if self.lockdown and identity not in self.admin_user_ids:
+            return {"status": "error", "message": "🔒 功能全局锁定，仅超级管理员可用"}
+        api = getattr(self, "api", None)
+        if not api:
+            return {"status": "error", "message": "ComfyUI API 未初始化"}
+
+        prompt = body.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return {"status": "error", "message": "请先填写提示词"}
+        if len(prompt) > 4000:
+            return {"status": "error", "message": "提示词最多 4000 字符"}
+        prompt = self._strip_prompt_residue(prompt.strip())
+        prompt = re.sub(r"<think[^>]*>.*?</think>", "", prompt, flags=re.S | re.I).strip()
+        if not prompt:
+            return {"status": "error", "message": "提示词为空"}
+
+        sensitive = self._find_sensitive_words(prompt, policy=self.default_private_policy)
+        is_admin = identity in self.admin_user_ids
+        if sensitive and not (is_admin and self.admin_bypass_sensitive):
+            return {"status": "error", "message": "触发敏感词：" + "、".join(sensitive[:5])}
+
+        try:
+            denoise = float(body.get("denoise", getattr(api, "tag_reverse_default_denoise", 0.55)))
+        except (TypeError, ValueError):
+            return {"status": "error", "message": "重绘力度必须是数字"}
+        if denoise > 1.0:
+            denoise = denoise / 100.0
+        if not (0.05 <= denoise <= 0.95):
+            return {"status": "error", "message": "重绘力度范围 5%..95%"}
+
+        try:
+            width = body.get("width")
+            height = body.get("height")
+            width = int(width) if width not in (None, "") else None
+            height = int(height) if height not in (None, "") else None
+        except (TypeError, ValueError):
+            return {"status": "error", "message": "宽高必须为整数"}
+        if (width is None) != (height is None) or (width is not None and not (64 <= width <= 4096 and 64 <= height <= 4096)):
+            return {"status": "error", "message": "宽高需同时填写且在 64..4096 范围内"}
+
+        source_path, err = self._page_decode_image(body, "img2img_input")
+        if err:
+            return {"status": "error", "message": err}
+
+        workflow_file, wf_err = self._page_img2img_workflow(body.get("workflow"), api)
+        if wf_err:
+            try:
+                if self._page_is_temp_image(source_path):
+                    Path(source_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            return {"status": "error", "message": wf_err}
+
+        raw_model = body.get("model") if isinstance(body.get("model"), dict) else {}
+        model_override, model_err = await api.resolve_model_override(
+            workflow_file or None,
+            raw_model.get("node_id"),
+            raw_model.get("name"),
+        )
+        if model_err:
+            try:
+                if self._page_is_temp_image(source_path):
+                    Path(source_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            return {"status": "error", "message": model_err}
+
+        selections, lora_err = await asyncio.to_thread(
+            self._page_validate_loras, body, api, workflow_file or None
+        )
+        if lora_err:
+            try:
+                if self._page_is_temp_image(source_path):
+                    Path(source_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            return {"status": "error", "message": lora_err}
+
+        task_id = uuid.uuid4().hex
+        self._page_generation_tasks[task_id] = {
+            "owner": identity, "kind": "img2img", "status": "queued",
+            "created_at": time.time(), "message": "已加入图生图队列",
+            "workflow": workflow_file or getattr(api, "wf_filename", ""),
+            "model": (model_override or {}).get("model_name", ""),
+        }
+        asyncio.create_task(
+            self._run_page_img2img(
+                task_id, identity, prompt, denoise, source_path, selections, width, height,
+                workflow_file, model_override,
+            )
+        )
+        return {"status": "ok", "data": {"task_id": task_id, "status": "queued", "message": "已加入图生图队列"}}
+
+    def _page_img2img_workflow(self, raw, api) -> "tuple[str, str]":
+        """校验 WebUI 图生图选中的工作流；空值表示沿用全局当前工作流。
+
+        只允许 workflow 目录下的普通 JSON，且拒绝反推专用工作流与辅助文件。
+        """
+        name = str(raw or "").strip()
+        if not name:
+            return "", ""
+        if "/" in name or "\\" in name or ".." in name or not name.casefold().endswith(".json"):
+            return "", "工作流文件名非法"
+        if self._is_workflow_aux_file(name):
+            return "", "该文件不是工作流文件"
+        if self._is_tag_reverse_workflow(name):
+            return "", "这是反推专用工作流，不能用于图生图"
+        workflow_dir = Path(getattr(api, "workflow_dir", ""))
+        if not (workflow_dir / name).is_file():
+            return "", f"工作流不存在: {name}"
+        return name, ""
+
+    async def _run_page_img2img(
+        self, task_id, identity, prompt, denoise, source_path, selections, width, height,
+        workflow_file=None, model_override=None,
+    ):
+        task = self._page_generation_tasks.get(task_id)
+        if not task:
+            return
+        task.update(status="generating", message="正在重绘…")
+        try:
+            rendered_prompt = self._sanitize_positive_prompt(prompt)
+            img_data, error, generation_metadata = await self.api.generate_img2img(
+                rendered_prompt, str(source_path), denoise=denoise,
+                lora_selections=selections, return_metadata=True,
+                workflow_file=workflow_file or None,
+                model_override=model_override,
+            )
+            if not img_data:
+                task.update(status="failed", message=f"图生图失败：{error}")
+                return
+            filename = f"{uuid.uuid4()}.png"
+            with open(self.output_dir / filename, "wb") as stream:
+                stream.write(img_data)
+            lora_labels = []
+            context = await asyncio.to_thread(self.api.get_lora_runtime_context, workflow_file or None)
+            catalog = context.get("catalog", {})
+            lookup = self.api._build_lora_lookup(catalog)
+            for selection in selections:
+                if selection.get("control"):
+                    continue
+                key = lookup.get(self.api._normalize_lora_key(selection.get("name")))
+                entry = catalog.get(key, {}) if key else {}
+                lora_labels.append(
+                    f"{entry.get('display_name') or selection.get('name')} "
+                    f"({selection.get('strength')}/{selection.get('clip_strength')})"
+                )
+            model_snapshot = (generation_metadata or {}).get("models", [])
+            await self._record_generation(
+                filename, rendered_prompt, "WebUI 图生图", lora_labels, models=model_snapshot,
+                workflow=workflow_file or None,
+            )
+            task.update(
+                status="completed", message="图生图完成", file=filename, prompt=rendered_prompt,
+                loras=lora_labels, models=model_snapshot, denoise=denoise,
+                workflow=workflow_file or getattr(self.api, "wf_filename", ""),
+                model=(model_override or {}).get("model_name", ""),
+            )
+            logger.info(
+                f"[ComfyUI] WebUI 图生图完成 user={identity} file={filename} "
+                f"denoise={denoise} workflow={workflow_file or getattr(self.api, 'wf_filename', '')} "
+                f"model={(model_override or {}).get('model_name', '') or '工作流默认'}"
+            )
+        except Exception as exc:
+            logger.exception(f"[ComfyUI] WebUI 图生图失败 task={task_id}: {exc}")
+            task.update(status="failed", message=f"图生图失败：{str(exc)[:180]}")
+        finally:
+            finished_at = time.time()
+            task["finished_at"] = finished_at
+            try:
+                if source_path and self._page_is_temp_image(source_path):
+                    Path(source_path).unlink(missing_ok=True)
+            except Exception:
+                pass
+            for old_id, old in list(self._page_generation_tasks.items()):
+                if old_id != task_id and finished_at - float(old.get("created_at", finished_at)) > 3600:
+                    self._page_generation_tasks.pop(old_id, None)
+
+    async def page_tag_reverse_info(self):
+        """反推页初始化信息：可用工作流、默认参数。"""
+        api = getattr(self, "api", None)
+        if not api:
+            return {"status": "error", "message": "ComfyUI API 未初始化"}
+        items = []
+        try:
+            for path in sorted(self.workflow_dir.glob("*.json")):
+                if self._is_workflow_aux_file(path.name):
+                    continue
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        workflow = json.load(f)
+                except Exception:
+                    continue
+                if not isinstance(workflow, dict):
+                    continue
+                classes = {
+                    str(node.get("class_type", ""))
+                    for node in workflow.values()
+                    if isinstance(node, dict)
+                }
+                if "WD14TaggerPlus" not in classes and "DanbooruTagClassifier" not in classes:
+                    continue
+                items.append({
+                    "file": path.name,
+                    "size": path.stat().st_size,
+                    "has_classifier": "DanbooruTagClassifier" in classes,
+                    "has_pause_node": "DanbooruTextPassthrough" in classes,
+                })
+        except Exception as e:
+            logger.warning(f"[ComfyUI] 扫描反推工作流失败: {e}")
+        current = getattr(api, "tag_reverse_workflow", "") or "wd_reverse_api.json"
+        if not any(item["file"] == current for item in items):
+            items.insert(0, {
+                "file": current, "size": 0,
+                "has_classifier": True, "has_pause_node": False, "missing": True,
+            })
+        return {"status": "ok", "data": {
+            "current": current,
+            "items": items,
+            "enable_api_query": bool(getattr(api, "tag_reverse_enable_api_query", False)),
+            "denoise": float(getattr(api, "tag_reverse_default_denoise", 0.55)),
+            "timeout": int(getattr(api, "tag_reverse_timeout", 600)),
+            "categories": [
+                {"key": key, "label": label}
+                for key, label, _index in getattr(api, "TAG_REVERSE_CATEGORIES", ())
+            ],
+        }}
 
     # ====== 核心绘图逻辑 ======
     async def _handle_paint_logic(self, event: AstrMessageEvent, direct_send: bool):
@@ -2313,6 +2800,8 @@ class ComfyUIPlugin(Star):
             "【基础指令】",
             "  /画图 <提示词> [宽x高]   生成图片（转发模式），如 /画图 1girl 832x1216",
             "  /画图no <提示词> [宽x高] 生成图片（直发模式）",
+            "  /反推              对图（或引用的图）反推 Danbooru tag，按 14 类分组",
+            "  /图生图 [力度] [描述] 对图（或引用的图）重绘一版",
             "  /comfy帮助         显示此帮助",
             "",
             "【LLM 模式】",
@@ -2594,7 +3083,7 @@ class ComfyUIPlugin(Star):
         else:
             yield event.plain_result(full_result)
 
-    @filter.command("违禁级别", aliases={"banlevel", "敏感级别"})
+    @filter.command("违禁级别", alias={"banlevel", "敏感级别"})
     async def cmd_set_policy(self, event: AstrMessageEvent):
         allowed, reason = self._check_access(event)
         if not allowed:
@@ -2638,7 +3127,7 @@ class ComfyUIPlugin(Star):
         logger.info(f"[ComfyUI] 群 {gid} 违禁级别已设为 {level}（操作者：{user_id}）")
         yield event.plain_result(f"✅ 已将本群违禁级别设置为：{level}")
 
-    @filter.command("comfy_lock", aliases=["全局锁定", "锁图", "绘图锁定"])
+    @filter.command("comfy_lock", alias={"全局锁定", "锁图", "绘图锁定"})
     async def cmd_comfy_lock(self, event: AstrMessageEvent):
         """管理员动态切换全局锁定状态"""
         user_id = str(event.get_sender_id())
@@ -2677,7 +3166,7 @@ class ComfyUIPlugin(Star):
 
         yield event.plain_result("❌ 参数无效，用法：/comfy_lock on|off|status")
 
-    @filter.command("comfy_wl", aliases=["白名单", "comfy_whitelist"])
+    @filter.command("comfy_wl", alias={"白名单", "comfy_whitelist"})
     async def cmd_comfy_wl(self, event: AstrMessageEvent):
         """管理员管理绘图群白名单（list/add/del/clear）"""
         user_id = str(event.get_sender_id())
@@ -2936,7 +3425,7 @@ class ComfyUIPlugin(Star):
             lines.append("\n切换：/comfy_model <加载器序号> <模型序号>")
         yield event.plain_result("\n".join(lines))
 
-    @filter.command("comfy_redraw", aliases=["图生图", "comfy_img2img"])
+    @filter.command("comfy_redraw", alias={"图生图", "comfy_img2img"})
     async def cmd_comfy_redraw(self, event: AstrMessageEvent):
         """图生图：把一张图作为画布，交给当前工作流重绘"""
         draw_source = "指令图生图"
@@ -2949,15 +3438,13 @@ class ComfyUIPlugin(Star):
             yield event.plain_result("❌ ComfyUI 服务未连接，请检查配置")
             return
 
-        image_comp = None
-        for comp in (getattr(event.message_obj, "message", None) or []):
-            if type(comp).__name__ == "Image":
-                image_comp = comp
-                break
+        images = await self._collect_event_images(event)
+        image_comp = images[0] if images else None
         if image_comp is None:
             yield event.plain_result(
                 "❌ 没有检测到图片\n"
-                "用法：**同一条消息**里发送 图片 + /comfy_redraw [重绘力度0~1] [画面描述]\n"
+                "用法：**同一条消息**里发送 图片 + /comfy_redraw [重绘力度0~1] [画面描述]，"
+                "或**引用**一张图再发指令\n"
                 "示例：/comfy_redraw 0.6 冬季服装，雪景（描述可省略，力度默认 0.55）"
             )
             return
@@ -3044,6 +3531,147 @@ class ComfyUIPlugin(Star):
             content=[image_component],
         )
         yield event.chain_result([forward_node])
+    async def _collect_event_images(self, event: AstrMessageEvent, quoted: bool = True) -> list:
+        """收集本消息与被引用（回复）消息里的图片组件，供反推 / 图生图共用。
+
+        引用消息的图片在 OneBot 适配器里会被放进 ``Reply.chain``；若该平台只给
+        了消息 ID，退化为调用 AstrBot 的引用解析工具取图片引用。
+        """
+        components = list(getattr(event.message_obj, "message", None) or [])
+        images = [comp for comp in components if type(comp).__name__ == "Image"]
+        if not quoted or images:
+            return images
+
+        for comp in components:
+            if type(comp).__name__ != "Reply":
+                continue
+            for inner in (getattr(comp, "chain", None) or []):
+                if type(inner).__name__ == "Image":
+                    images.append(inner)
+
+        if images:
+            return images
+
+        try:
+            from astrbot.core.utils.quoted_message import extract_quoted_message_images
+
+            refs = await extract_quoted_message_images(event)
+        except Exception as exc:
+            logger.debug(f"[ComfyUI] 引用图片解析不可用: {exc}")
+            refs = []
+        for ref in refs or []:
+            try:
+                images.append(Image(file=str(ref)))
+            except Exception:
+                continue
+        return images
+
+    @staticmethod
+    def _format_tag_reverse(payload: dict, limit: int = 1800) -> str:
+        """把反推结果排成聊天可读的分段文本；超长时只留分类计数。"""
+        categories = payload.get("categories") or []
+        tags = payload.get("tags") or []
+        elapsed = payload.get("elapsed")
+        workflow = payload.get("workflow") or ""
+        head = f"🏷️ 反推完成 · {len(tags)} 个 tag"
+        if isinstance(elapsed, (int, float)):
+            head += f" · {elapsed:.1f} 秒"
+        if workflow:
+            head += f" · {workflow}"
+        lines = [head, "━━━━━━━━━━━━━━━━━━"]
+
+        body = []
+        for item in categories:
+            item_tags = item.get("tags") or []
+            if not item_tags:
+                continue
+            body.append(f"{item.get('label', '')}({len(item_tags)})")
+            body.append("  " + ", ".join(str(tag) for tag in item_tags))
+
+        if not body:
+            lines.append("（没有识别到 tag）")
+            return "\n".join(lines)
+
+        text = "\n".join(lines + body)
+        if len(text) <= limit:
+            return text
+
+        brief = [
+            f"{item.get('label', '')}({len(item.get('tags') or [])})"
+            for item in categories
+            if item.get("tags")
+        ]
+        lines.append(" · ".join(brief))
+        lines.append("")
+        lines.append("（结果较长，仅显示各分类数量；请到 WebUI 反推页查看完整 tag）")
+        return "\n".join(lines)
+
+    @filter.command("反推", alias={"comfy_tag", "反推tag", "taging"})
+    async def cmd_tag_reverse(self, event: AstrMessageEvent):
+        """反推 tag：对消息里的图片（或引用消息里的图片）跑反推工作流，返回分类 tag"""
+        allowed, reason = self._check_access(event)
+        if not allowed:
+            yield event.plain_result(reason)
+            return
+
+        if not getattr(self, "api", None):
+            yield event.plain_result("❌ ComfyUI 服务未连接，请检查配置")
+            return
+
+        images = await self._collect_event_images(event)
+        if not images:
+            yield event.plain_result(
+                "❌ 没有检测到图片\n"
+                "用法：**同一条消息**里发送 图片 + /反推，或**引用**一张图再发 /反推\n"
+                "反推会用当前配置的反推工作流（默认 wd_reverse_api.json）识别 Danbooru tag 并按 14 类分组"
+            )
+            return
+
+        ok, remain = self._check_cooldown(event)
+        if not ok:
+            yield event.plain_result(f"⏱️ 冷却中，请在 {remain} 秒后重试")
+            return
+
+        image_comp = images[0]
+        try:
+            local_path = await image_comp.convert_to_file_path()
+        except Exception as e:
+            logger.warning(f"[ComfyUI] 反推读取图片失败: {e}")
+            yield event.plain_result(f"❌ 图片读取失败: {str(e)[:60]}")
+            return
+
+        prepared = str(local_path)
+        try:
+            if HAS_PIL:
+                with PILImage.open(local_path) as im:
+                    im = im.convert("RGB")
+                    w, h = im.size
+                    max_side = max(w, h)
+                    if max_side > 1536:
+                        scale = 1536 / max_side
+                        im = im.resize(
+                            (max(1, int(w * scale)), max(1, int(h * scale))),
+                            PILImage.LANCZOS,
+                        )
+                    tmp_path = self.data_dir / "tag_reverse_input.png"
+                    im.save(tmp_path, "PNG")
+                    prepared = str(tmp_path)
+        except Exception as e:
+            logger.warning(f"[ComfyUI] 反推图片预处理失败，按原图上传: {e}")
+
+        logger.info(f"[ComfyUI] 🏷️ 反推开始 | 用户: {event.get_sender_id()}")
+        payload, error = await self.api.generate_tag_reverse(prepared)
+        if not payload:
+            logger.error(f"[ComfyUI] 反推失败: {error}")
+            yield event.plain_result(f"❌ 反推失败：{error}")
+            return
+
+        logger.info(
+            f"[ComfyUI] ✅ 反推完成 | 用户: {event.get_sender_id()} "
+            f"| tags={len(payload.get('tags') or [])}"
+        )
+        yield event.plain_result(self._format_tag_reverse(payload))
+
     @filter.command("comfy_save")
     async def cmd_comfy_save(self, event: AstrMessageEvent):
         """保存/导入工作流"""
@@ -3275,7 +3903,7 @@ class ComfyUIPlugin(Star):
         except Exception as e:
             yield event.plain_result(f"❌ 清空失败: {e}")
 
-    @filter.command("当前工作流", aliases=["comfy_current", "当前wf"])
+    @filter.command("当前工作流", alias={"comfy_current", "当前wf"})
     async def cmd_comfy_current(self, event: AstrMessageEvent):
         api = self.api
         current_file = api.wf_filename or "未配置"
@@ -3304,7 +3932,7 @@ class ComfyUIPlugin(Star):
                 lines.append(f"- 该节点当前文本: {text[:80]}")
         yield event.plain_result("\n".join(lines))
 
-    @filter.command("测试lora", aliases=["lora_test", "lora测试"])
+    @filter.command("测试lora", alias={"lora_test", "lora测试"})
     async def cmd_lora_test(self, event: AstrMessageEvent):
         allowed, reason = self._check_access(event)
         if not allowed:
@@ -3509,7 +4137,7 @@ class ComfyUIPlugin(Star):
 
         yield event.plain_result("\n".join(lines))
 
-    @filter.command("重绘", aliases=["重抽", "reroll"])
+    @filter.command("重绘", alias={"重抽", "reroll"})
     async def cmd_reroll(self, event: AstrMessageEvent):
         full_msg = (event.message_str or "").strip()
         full_msg = re.sub(r'\[At:\d+\]\s*', '', full_msg).strip()
@@ -3521,7 +4149,7 @@ class ComfyUIPlugin(Star):
         async for result in self._handle_paint_logic(event, direct_send=True):
             yield result
 
-    @filter.command("画图", aliases=["绘画"])
+    @filter.command("画图", alias={"绘画"})
     async def cmd_paint(self, event: AstrMessageEvent):
         async for result in self._handle_paint_logic(event, direct_send=False):
             yield result

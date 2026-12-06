@@ -24,6 +24,16 @@
     generationTimer: null,
     generationBusy: false,
     submitting: false,
+    panel: "txt2img",
+    i2iLoras: [],
+    i2iModels: [],
+    i2iModelSeq: 0,
+    i2iLorasLoaded: false,
+    i2iBusy: false,
+    i2iSource: null,
+    revInfo: null,
+    revBusy: false,
+    revSource: null,
   };
 
   /* ---------- 基础工具 ---------- */
@@ -216,16 +226,17 @@
       row.appendChild(select);
       row.appendChild(save);
       box.appendChild(row);
-      if (loader.filtered && loader.unknown_count) {
-        var note = document.createElement("div");
-        note.className = "hint model-note";
-        note.textContent = "按工作流/模型名称过滤；另有 " + loader.unknown_count + " 个名称无法分类的候选未列出。";
+      var note = document.createElement("div");
+      note.className = "hint model-note";
+      if (loader.family === "unknown") {
+        note.textContent = "工作流名未识别出模型家族，显示 ComfyUI 为此加载器提供的全部候选（"
+          + (loader.all_options_count || (loader.options || []).length) + " 个）。";
         box.appendChild(note);
-      } else if (loader.family === "unknown") {
-        var unknown = document.createElement("div");
-        unknown.className = "hint model-note";
-        unknown.textContent = "未识别工作流类型，显示 ComfyUI 为此加载器提供的全部候选。";
-        box.appendChild(unknown);
+      } else if (loader.filtered) {
+        var group = (loader.family_group && loader.family_group.length) ? loader.family_group.join(" / ") : loader.family;
+        note.textContent = "只列出 " + group + " 家族的兼容候选：" + (loader.options || []).length
+          + " 个，已排除其它家族 " + (loader.excluded_count || 0) + " 个。";
+        box.appendChild(note);
       }
     });
   }
@@ -375,12 +386,18 @@
   }
 
   function collectLoraSelection() {
+    return collectLoraSelectionFrom("#loraControls .lora-row", state.loras);
+  }
+
+  function collectLoraSelectionFrom(selector, items) {
     var selected = [];
-    document.querySelectorAll(".lora-row").forEach(function (row) {
+    document.querySelectorAll(selector).forEach(function (row) {
       var enabled = row.querySelector(".lora-enabled");
       if (!enabled || !enabled.checked) return;
+      var item = (items || [])[Number(row.dataset.loraIndex)];
+      if (!item) return;
       selected.push({
-        name: state.loras[Number(row.dataset.loraIndex)].name,
+        name: item.name,
         strength: Number(row.querySelector(".lora-strength").value),
         clip_strength: Number(row.querySelector(".lora-clip").value),
         trigger_indexes: Array.from(row.querySelectorAll(".lora-trigger:checked")).map(function (el) { return Number(el.value); }),
@@ -482,7 +499,7 @@
 
   function resetDrawSelection() {
     $("drawPrompt").value = "";
-    document.querySelectorAll(".lora-row").forEach(function (row) {
+    document.querySelectorAll("#loraControls .lora-row").forEach(function (row) {
       var item = state.loras[Number(row.dataset.loraIndex)] || {};
       row.querySelector(".lora-enabled").checked = !!item.default_active;
       row.querySelector(".lora-strength").value = String(Number(item.default_strength == null ? 1 : item.default_strength));
@@ -765,6 +782,579 @@
     });
   }
 
+
+  /* ================= 三页导航 ================= */
+  var PANELS = ["txt2img", "img2img", "reverse"];
+  var PANEL_TITLES = { txt2img: "文生图", img2img: "图生图", reverse: "反推" };
+
+  function switchPanel(name) {
+    if (PANELS.indexOf(name) < 0) name = "txt2img";
+    state.panel = name;
+    PANELS.forEach(function (p) {
+      var panel = $("panel-" + p);
+      if (panel) panel.hidden = (p !== name);
+    });
+    document.querySelectorAll(".nav-item").forEach(function (btn) {
+      var active = btn.dataset.panel === name;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+    });
+    try { window.localStorage.setItem("comfyui.panel", name); } catch (e) { /* ignore */ }
+    if (name === "img2img") {
+      loadI2iWorkflows().then(function () {
+        return loadI2iModels();
+      }).then(function () {
+        if (!state.i2iLorasLoaded) return loadI2iLoras();
+      });
+    }
+    if (name === "reverse") loadTagReverseInfo();
+  }
+
+  function restorePanel() {
+    var saved = "";
+    try { saved = window.localStorage.getItem("comfyui.panel") || ""; } catch (e) { saved = ""; }
+    switchPanel(PANELS.indexOf(saved) >= 0 ? saved : "txt2img");
+  }
+
+  /* ================= 图片选择公共逻辑 ================= */
+  function readFileAsDataUrl(file) {
+    return new Promise(function (resolve, reject) {
+      var reader = new FileReader();
+      reader.onload = function () { resolve(String(reader.result || "")); };
+      reader.onerror = function () { reject(new Error("读取本地图片失败")); };
+      reader.readAsDataURL(file);
+    });
+  }
+
+  function setSource(target, source) {
+    state[target] = source || null;
+    var isRev = target === "revSource";
+    var preview = $(isRev ? "revPreview" : "i2iPreview");
+    var img = $(isRev ? "revPreviewImg" : "i2iPreviewImg");
+    var btn = $(isRev ? "revBtn" : "i2iBtn");
+    if (!source) {
+      preview.hidden = true;
+      img.removeAttribute("src");
+      if (btn) btn.disabled = true;
+      if (isRev) $("revCopyAll").disabled = true;
+      return;
+    }
+    preview.hidden = false;
+    if (source.dataUrl) {
+      img.src = source.dataUrl;
+    } else {
+      apiGet("page/thumb", { file: source.file, size: 512 }).then(function (data) {
+        img.src = data.data_url;
+      }).catch(function (e) {
+        toast("预览加载失败：" + (e.message || e));
+      });
+    }
+    if (btn) btn.disabled = false;
+  }
+
+  function loadPickerGrid(target) {
+    var isRev = target === "revSource";
+    var picker = $(isRev ? "revHistoryPicker" : "i2iHistoryPicker");
+    var grid = $(isRev ? "revHistoryGrid" : "i2iHistoryGrid");
+    picker.hidden = false;
+    grid.innerHTML = '<div class="empty">加载历史…</div>';
+    apiGet("page/history", { limit: 48 }).then(function (data) {
+      var items = (data.items || []).slice(0, 48);
+      grid.textContent = "";
+      if (!items.length) {
+        grid.innerHTML = '<div class="empty">还没有出图历史</div>';
+        return;
+      }
+      items.forEach(function (item) {
+        var cell = document.createElement("div");
+        cell.className = "h-cell";
+        cell.title = item.prompt || item.file;
+        var img = document.createElement("img");
+        img.alt = item.file;
+        img.loading = "lazy";
+        cell.appendChild(img);
+        apiGet("page/thumb", { file: item.file, size: 256 }).then(function (thumb) {
+          img.src = thumb.data_url;
+        }).catch(function () { /* ignore */ });
+        cell.addEventListener("click", function () {
+          setSource(target, { file: item.file });
+          picker.hidden = true;
+        });
+        grid.appendChild(cell);
+      });
+    }).catch(function (e) {
+      grid.innerHTML = '<div class="empty">' + escapeHtml(e.message || "历史读取失败") + '</div>';
+    });
+  }
+
+  function bindImagePicker(fileId, target, pickHistoryId, clearId, pickerId) {
+    $(fileId).addEventListener("change", function (e) {
+      var file = e.target.files && e.target.files[0];
+      if (!file) return;
+      if (file.size > 32 * 1024 * 1024) { toast("图片不能超过 32MB"); e.target.value = ""; return; }
+      readFileAsDataUrl(file).then(function (dataUrl) {
+        setSource(target, { dataUrl: dataUrl, name: file.name });
+        $(pickerId).hidden = true;
+      }).catch(function (err) {
+        toast(err.message || "读取图片失败");
+      }).finally(function () { e.target.value = ""; });
+    });
+    $(pickHistoryId).addEventListener("click", function () { loadPickerGrid(target); });
+    $(clearId).addEventListener("click", function () {
+      setSource(target, null);
+      $(pickerId).hidden = true;
+    });
+  }
+
+  /* ================= 通用任务轮询 ================= */
+  function pollTask(taskId, onUpdate, opts) {
+    opts = opts || {};
+    var tries = 0;
+    var errors = 0;
+    function tick() {
+      tries += 1;
+      if (tries > (opts.maxTries || 900)) {
+        onUpdate({ status: "failed", message: "状态轮询已达上限，请检查 ComfyUI 队列。" });
+        return;
+      }
+      apiGet("page/generation-status", { task_id: taskId }).then(function (task) {
+        errors = 0;
+        if (task.status === "queued" || task.status === "generating" || task.status === "running") {
+          onUpdate(task);
+          window.setTimeout(tick, 1200);
+          return;
+        }
+        onUpdate(task);
+      }).catch(function (e) {
+        errors += 1;
+        if (errors < 3) { window.setTimeout(tick, 1800); return; }
+        onUpdate({ status: "failed", message: (e.message || "读取任务状态失败") + "；请检查 ComfyUI 队列。" });
+      });
+    }
+    tick();
+  }
+
+  /* ================= 图生图 ================= */
+  function loadI2iWorkflows() {
+    var meta = $("i2iWorkflowMeta");
+    return apiGet("page/workflows").then(function (data) {
+      var sel = $("i2iWorkflow");
+      var keep = sel.value;
+      sel.textContent = "";
+      var head = document.createElement("option");
+      head.value = "";
+      head.textContent = "跟随当前工作流" + (data && data.current ? "（" + data.current + "）" : "");
+      sel.appendChild(head);
+      ((data && data.items) || []).forEach(function (item) {
+        var opt = document.createElement("option");
+        opt.value = item.file;
+        opt.textContent = item.file;
+        sel.appendChild(opt);
+      });
+      var exists = Array.prototype.some.call(sel.options, function (o) { return o.value === keep; });
+      sel.value = exists ? keep : "";
+      meta.textContent = sel.value ? ("本次使用 " + sel.value) : "本页不选则跟随当前工作流";
+    }).catch(function (e) {
+      meta.textContent = e.message || "工作流列表读取失败";
+    });
+  }
+
+  function loadI2iModels(workflow) {
+    var sel = $("i2iModel");
+    var meta = $("i2iModelMeta");
+    if (!sel || !meta) return Promise.resolve(null);
+    var seq = ++state.i2iModelSeq;
+    var keep = sel.value;
+    var wf = typeof workflow === "string" ? workflow : ($("i2iWorkflow") ? $("i2iWorkflow").value : "");
+    var params = {};
+    if (wf) params.workflow = wf;
+    meta.textContent = "读取模型候选中…";
+    return apiGet("page/models", params).then(function (data) {
+      if (seq !== state.i2iModelSeq) return null;
+      state.i2iModels = (data && data.loaders) || [];
+      sel.textContent = "";
+      var head = document.createElement("option");
+      head.value = "";
+      head.textContent = "跟随工作流默认";
+      sel.appendChild(head);
+      var usable = 0;
+      state.i2iModels.forEach(function (loader) {
+        if (loader.error || !(loader.options || []).length) return;
+        (loader.options || []).forEach(function (name) {
+          var opt = document.createElement("option");
+          opt.value = String(loader.node_id) + "||" + name;
+          opt.textContent = name;
+          sel.appendChild(opt);
+          usable += 1;
+        });
+      });
+      var exists = Array.prototype.some.call(sel.options, function (o) { return o.value === keep; });
+      sel.value = exists ? keep : "";
+      if (!usable) {
+        meta.textContent = (data && data.error) || "当前工作流没有可选的 Checkpoint/UNet";
+      } else if (sel.value) {
+        meta.textContent = "本次使用 " + sel.value.split("||").slice(1).join("||");
+      } else {
+        var group = "";
+        state.i2iModels.forEach(function (loader) {
+          if (loader.error) return;
+          if (loader.family_group && loader.family_group.length) group = loader.family_group.join(" / ");
+          else if (loader.family) group = loader.family;
+        });
+        meta.textContent = "不选则用工作流里写好的模型（" + usable + " 个候选"
+          + (group ? " · " + group + " 家族" : "") + "）";
+      }
+      return data;
+    }).catch(function (e) {
+      if (seq !== state.i2iModelSeq) return null;
+      state.i2iModels = [];
+      meta.textContent = e.message || "模型列表读取失败";
+      return null;
+    });
+  }
+
+  function currentI2iModel() {
+    var sel = $("i2iModel");
+    var raw = sel ? String(sel.value || "") : "";
+    if (!raw) return null;
+    var parts = raw.split("||");
+    var nodeId = parts.shift() || "";
+    var name = parts.join("||");
+    if (!nodeId || !name) return null;
+    return { node_id: nodeId, name: name };
+  }
+
+  function loadI2iLoras(workflow) {
+    $("i2iLoraMeta").textContent = "读取 LoRA 候选…";
+    var params = {};
+    var wf = typeof workflow === "string" ? workflow : ($("i2iWorkflow") ? $("i2iWorkflow").value : "");
+    if (wf) params.workflow = wf;
+    return apiGet("page/loras", params).then(function (data) {
+      state.i2iLoras = (data && data.items) || [];
+      state.i2iLorasLoaded = true;
+      if (data) {
+        if (Number.isFinite(Number(data.strength_min))) state.loraStrengthMin = Number(data.strength_min);
+        if (Number.isFinite(Number(data.strength_max))) state.loraStrengthMax = Number(data.strength_max);
+      }
+      renderLoraList("i2iLoraControls", "i2iLoraMeta", state.i2iLoras, data);
+    }).catch(function (e) {
+      state.i2iLoras = [];
+      state.i2iLorasLoaded = false;
+      $("i2iLoraMeta").textContent = e.message || "LoRA 列表读取失败";
+      $("i2iLoraControls").innerHTML = '<div class="empty">' + escapeHtml(e.message || "LoRA 列表读取失败") + '</div>';
+    });
+  }
+
+  function renderLoraList(boxId, metaId, items, data) {
+    var box = $(boxId);
+    var maxCount = Number((data && data.max_lora_count) || 4);
+    box.textContent = "";
+    if (data) {
+      $(metaId).textContent = items.length
+        ? ((data.workflow || "当前工作流") + " · " + items.length + " 个候选 · 本次最多 " + maxCount + " 个")
+        : (!data.enabled ? "LoRA 控制未启用" : (!data.supported ? "当前工作流没有 LoRA 加载器" : "当前工作流没有 LoRA 候选"));
+    }
+    if (!items.length) {
+      box.innerHTML = '<div class="empty">无 LoRA 可选。</div>';
+      return;
+    }
+    items.forEach(function (item, index) {
+      var card = document.createElement("div");
+      card.className = "lora-row";
+      card.dataset.loraIndex = String(index);
+      var head = document.createElement("div");
+      head.className = "lora-head";
+      var label = document.createElement("label");
+      label.className = "lora-name";
+      var check = document.createElement("input");
+      check.type = "checkbox";
+      check.className = "lora-enabled";
+      check.checked = !!item.default_active;
+      check.setAttribute("aria-label", "本次启用 LoRA " + (item.display_name || item.name));
+      var name = document.createElement("span");
+      name.textContent = item.display_name || item.name;
+      label.appendChild(check);
+      label.appendChild(name);
+      head.appendChild(label);
+      card.appendChild(head);
+      card.appendChild(makeStrengthControl("强度", item.default_strength, "lora-strength"));
+      card.appendChild(makeStrengthControl("Clip strength", item.default_clip_strength, "lora-clip"));
+      var triggers = item.trigger_options || [];
+      if (triggers.length) {
+        var wrap = document.createElement("div");
+        wrap.className = "trigger-list";
+        var title = document.createElement("div");
+        title.className = "hint";
+        title.textContent = "触发词（选中后本次注入提示词）";
+        wrap.appendChild(title);
+        triggers.forEach(function (trigger, triggerIndex) {
+          var tl = document.createElement("label");
+          tl.className = "trigger-option";
+          var tc = document.createElement("input");
+          tc.type = "checkbox";
+          tc.className = "lora-trigger";
+          tc.value = String(triggerIndex + 1);
+          var ts = document.createElement("span");
+          ts.textContent = trigger;
+          tl.appendChild(tc);
+          tl.appendChild(ts);
+          wrap.appendChild(tl);
+        });
+        card.appendChild(wrap);
+      }
+      box.appendChild(card);
+    });
+  }
+
+  function renderI2iResult(task) {
+    var box = $("i2iResult");
+    box.textContent = "";
+    if (!task) return;
+    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : "state-pending");
+    var text = document.createElement("span");
+    text.textContent = task.message || task.status || "";
+    box.appendChild(text);
+    if (task.status === "completed" && task.file) {
+      var open = document.createElement("button");
+      open.className = "btn btn-small";
+      open.textContent = "在历史中查看";
+      open.addEventListener("click", function () {
+        open.disabled = true;
+        switchPanel("txt2img");
+        loadHistory(task.file).then(function () { loadStatus(); }).catch(function (e) {
+          toast("打开历史详情失败：" + (e.message || e));
+        }).finally(function () { open.disabled = false; });
+      });
+      box.appendChild(open);
+    }
+  }
+
+  function submitImg2Img() {
+    if (state.i2iBusy) return;
+    var src = state.i2iSource;
+    if (!src) { toast("请先选择源图片"); return; }
+    if (!state.i2iLorasLoaded) { toast("LoRA 候选尚未加载，请稍候"); return; }
+    var prompt = $("i2iPrompt").value.trim();
+    var denoise = Number($("i2iDenoise").value);
+    if (!Number.isFinite(denoise) || denoise < 5 || denoise > 95) { toast("重绘力度范围 5%..95%"); return; }
+    var width = $("i2iW").value.trim();
+    var height = $("i2iH").value.trim();
+    if (!!width !== !!height) { toast("宽高需同时填写，或都留空"); return; }
+    var loras = collectLoraSelectionFrom("#i2iLoraControls .lora-row", state.i2iLoras);
+    var maxCount = state.maxLoraCount || 4;
+    if (loras.length > maxCount) { toast("最多选择 " + maxCount + " 个 LoRA"); return; }
+    if (loras.some(function (item) {
+      return !Number.isFinite(item.strength) || !Number.isFinite(item.clip_strength)
+        || item.strength < state.loraStrengthMin || item.strength > state.loraStrengthMax
+        || item.clip_strength < state.loraStrengthMin || item.clip_strength > state.loraStrengthMax;
+    })) {
+      toast("LoRA 权重必须是有效数字，范围 " + state.loraStrengthMin + ".." + state.loraStrengthMax);
+      return;
+    }
+    if (!prompt) { prompt = ""; }
+    var payload = { prompt: prompt, denoise: denoise, loras: loras };
+    var wfSel = $("i2iWorkflow");
+    var wf = wfSel ? String(wfSel.value || "") : "";
+    if (wf) payload.workflow = wf;
+    var modelSel = currentI2iModel();
+    if (modelSel) payload.model = modelSel;
+    if (src.file) payload.file = src.file;
+    else payload.image = src.dataUrl;
+    if (width && height) { payload.width = Number(width); payload.height = Number(height); }
+
+    state.i2iBusy = true;
+    $("i2iBtn").disabled = true;
+    $("i2iBtn").textContent = "提交中…";
+    renderI2iResult({ status: "pending", message: "已提交，正在重绘…" });
+    apiPost("page/img2img", payload).then(function (result) {
+      $("i2iBtn").textContent = "重绘中…";
+      pollTask(result.task_id, function (task) {
+        renderI2iResult(task);
+        if (task.status !== "queued" && task.status !== "generating" && task.status !== "running") {
+          state.i2iBusy = false;
+          $("i2iBtn").disabled = !state.i2iSource;
+          $("i2iBtn").textContent = "开始重绘";
+          loadStatus();
+          loadHistory();
+        }
+      });
+    }).catch(function (e) {
+      state.i2iBusy = false;
+      $("i2iBtn").disabled = !state.i2iSource;
+      $("i2iBtn").textContent = "开始重绘";
+      renderI2iResult({ status: "failed", message: e.message || "提交失败" });
+    });
+  }
+
+  function resetImg2Img() {
+    $("i2iPrompt").value = "";
+    if ($("i2iModel")) $("i2iModel").value = "";
+    if ($("i2iModelMeta")) $("i2iModelMeta").textContent = "不选则用工作流里写好的模型";
+    $("i2iW").value = "";
+    $("i2iH").value = "";
+    $("i2iDenoise").value = "55";
+    setSource("i2iSource", null);
+    $("i2iResult").textContent = "";
+    $("i2iHistoryPicker").hidden = true;
+    document.querySelectorAll("#i2iLoraControls .lora-row").forEach(function (row) {
+      var item = state.i2iLoras[Number(row.dataset.loraIndex)] || {};
+      row.querySelector(".lora-enabled").checked = !!item.default_active;
+      row.querySelector(".lora-strength").value = String(Number(item.default_strength == null ? 1 : item.default_strength));
+      row.querySelector(".lora-strength-range").value = row.querySelector(".lora-strength").value;
+      row.querySelector(".lora-clip").value = String(Number(item.default_clip_strength == null ? 1 : item.default_clip_strength));
+      row.querySelector(".lora-clip-range").value = row.querySelector(".lora-clip").value;
+      row.querySelectorAll(".lora-trigger").forEach(function (c) { c.checked = false; });
+    });
+  }
+
+  /* ================= 反推 ================= */
+  function loadTagReverseInfo() {
+    return apiGet("page/tag-reverse-info").then(function (data) {
+      state.revInfo = data || {};
+      var sel = $("revWorkflow");
+      var keep = sel.value;
+      sel.textContent = "";
+      var opt0 = document.createElement("option");
+      opt0.value = "";
+      opt0.textContent = "内置 wd_reverse_api.json";
+      sel.appendChild(opt0);
+      (data.items || []).forEach(function (item) {
+        var opt = document.createElement("option");
+        opt.value = item.file;
+        var suffix = item.missing ? "（缺失）" : (item.has_pause_node ? " · 自动剪枝" : "");
+        opt.textContent = item.file + suffix;
+        sel.appendChild(opt);
+      });
+      if (keep) sel.value = keep;
+      else if (data.current && data.current !== "wd_reverse_api.json") sel.value = data.current;
+      $("revApiQuery").checked = !!data.enable_api_query;
+      $("revWorkflowMeta").textContent = (data.items || []).length + " 个工作流 · 超时 " + (data.timeout || 600) + " 秒";
+    }).catch(function (e) {
+      $("revWorkflowMeta").textContent = e.message || "反推工作流读取失败";
+    });
+  }
+
+  function renderReverseResult(task) {
+    var box = $("revResult");
+    box.textContent = "";
+    if (!task) return;
+    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : "state-pending");
+    var text = document.createElement("span");
+    text.textContent = task.message || task.status || "";
+    box.appendChild(text);
+    if (task.status === "completed" && Number.isFinite(Number(task.elapsed))) {
+      var meta = document.createElement("span");
+      meta.className = "hint";
+      meta.textContent = "耗时 " + task.elapsed + " 秒 · " + (task.workflow || "");
+      box.appendChild(meta);
+    }
+  }
+
+  function renderReverseCategories(task) {
+    var card = $("revOutCard");
+    var box = $("revCategories");
+    var categories = (task && task.categories) || [];
+    box.textContent = "";
+    if (!categories.length) {
+      card.hidden = true;
+      $("revCopyAll").disabled = true;
+      return;
+    }
+    card.hidden = false;
+    var total = 0;
+    categories.forEach(function (category) {
+      var tags = category.tags || [];
+      total += tags.length;
+      var wrap = document.createElement("div");
+      wrap.className = "tag-category";
+      var head = document.createElement("div");
+      head.className = "tag-category-head";
+      var name = document.createElement("span");
+      name.className = "tag-category-name";
+      name.textContent = category.label || category.key;
+      var count = document.createElement("span");
+      count.className = "tag-category-count";
+      count.textContent = tags.length + " 个";
+      head.appendChild(name);
+      head.appendChild(count);
+      wrap.appendChild(head);
+      if (!tags.length) {
+        var empty = document.createElement("div");
+        empty.className = "tag-empty";
+        empty.textContent = "（无）";
+        wrap.appendChild(empty);
+      } else {
+        var chips = document.createElement("div");
+        chips.className = "tag-chips";
+        tags.forEach(function (tag) {
+          var chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "tag-chip";
+          chip.textContent = tag;
+          chip.title = "点击复制";
+          chip.addEventListener("click", function () {
+            var text = String(tag);
+            fallbackCopy(text);
+            chip.classList.add("copied");
+            window.setTimeout(function () { chip.classList.remove("copied"); }, 900);
+          });
+          chips.appendChild(chip);
+        });
+        wrap.appendChild(chips);
+      }
+      box.appendChild(wrap);
+    });
+    $("revOutMeta").textContent = "共 " + total + " 个 tag · " + categories.length + " 个分类";
+    $("revCopyAll").disabled = total === 0;
+  }
+
+  function submitTagReverse() {
+    if (state.revBusy) return;
+    var src = state.revSource;
+    if (!src) { toast("请先选择要反推的图片"); return; }
+    var payload = {
+      workflow: $("revWorkflow").value || "",
+      enable_api_query: $("revApiQuery").checked,
+    };
+    if (src.file) payload.file = src.file;
+    else payload.image = src.dataUrl;
+
+    state.revBusy = true;
+    $("revBtn").disabled = true;
+    $("revBtn").textContent = "反推中…";
+    $("revOutCard").hidden = true;
+    $("revCopyAll").disabled = true;
+    renderReverseResult({ status: "pending", message: "已提交，正在反推…" });
+    apiPost("page/tag-reverse", payload).then(function (result) {
+      pollTask(result.task_id, function (task) {
+        if (task.status === "queued" || task.status === "running" || task.status === "generating") {
+          renderReverseResult(task);
+          return;
+        }
+        state.revBusy = false;
+        $("revBtn").disabled = !state.revSource;
+        $("revBtn").textContent = "开始反推";
+        renderReverseResult(task);
+        if (task.status === "completed") {
+          state.revLastTags = task.tags || [];
+          renderReverseCategories(task);
+        }
+      });
+    }).catch(function (e) {
+      state.revBusy = false;
+      $("revBtn").disabled = !state.revSource;
+      $("revBtn").textContent = "开始反推";
+      renderReverseResult({ status: "failed", message: e.message || "提交失败" });
+    });
+  }
+
+  function copyAllReverseTags() {
+    var tags = state.revLastTags || [];
+    if (!tags.length) { toast("还没有可复制的 tag"); return; }
+    fallbackCopy(tags.join(", "));
+    toast("已复制 " + tags.length + " 个 tag");
+  }
+
   /* ---------- 加载 ---------- */
   function loadStatus() {
     apiGet("page/status").then(renderStatus).catch(function () { renderStatus(null); });
@@ -781,6 +1371,13 @@
     loadModels();
     loadLoras();
     loadHistory();
+    loadTagReverseInfo();
+    loadI2iWorkflows().then(function () {
+      return loadI2iModels();
+    }).then(function () {
+      state.i2iLorasLoaded = false;
+      return loadI2iLoras();
+    });
   }
 
   /* ---------- 启动 ---------- */
@@ -802,6 +1399,33 @@
     var dImg = $("dImg");
     dImg.title = "点击查看大图";
     dImg.addEventListener("click", openLightbox);
+
+    document.querySelectorAll(".nav-item").forEach(function (btn) {
+      btn.addEventListener("click", function () { switchPanel(btn.dataset.panel); });
+    });
+
+    bindImagePicker("i2iFile", "i2iSource", "i2iPickHistory", "i2iClear", "i2iHistoryPicker");
+    bindImagePicker("revFile", "revSource", "revPickHistory", "revClear", "revHistoryPicker");
+    $("i2iBtn").addEventListener("click", submitImg2Img);
+    $("i2iReset").addEventListener("click", resetImg2Img);
+    $("revBtn").addEventListener("click", submitTagReverse);
+    $("revCopyAll").addEventListener("click", copyAllReverseTags);
+    $("revWorkflow").addEventListener("change", function () {
+      if ($("revWorkflow").value) { state.revInfo = state.revInfo || {}; }
+    });
+    $("i2iWorkflow").addEventListener("change", function () {
+      var wf = String($("i2iWorkflow").value || "");
+      $("i2iWorkflowMeta").textContent = wf ? ("本次使用 " + wf) : "本页不选则跟随当前工作流";
+      state.i2iLorasLoaded = false;
+      loadI2iModels(wf);
+      loadI2iLoras(wf);
+    });
+    $("i2iModel").addEventListener("change", function () {
+      var picked = currentI2iModel();
+      var meta = $("i2iModelMeta");
+      if (!meta) return;
+      meta.textContent = picked ? ("本次使用 " + picked.name) : "不选则用工作流里写好的模型";
+    });
   }
 
   function applyTheme(ctx) {
@@ -821,9 +1445,11 @@
     }
     bridge.ready().then(function (ctx) {
       if (ctx) { applyTheme(ctx); }
+      restorePanel();
       loadAll();
     }).catch(function (e) {
       toast("初始化超时：" + (e.message || e));
+      restorePanel();
       loadAll();
     });
   }
