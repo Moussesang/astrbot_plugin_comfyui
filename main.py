@@ -55,7 +55,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "3.0.1",
+    "3.0.2",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -1630,7 +1630,7 @@ class ComfyUIPlugin(Star):
         return list(latest.values())
 
     async def _record_generation(self, filename: str, prompt: str, source: str,
-                                 lora_selections=None, event=None):
+                                 lora_selections=None, event=None, models=None):
         """成功出图后追加一条出图历史（异步，不阻塞主流程）"""
         entry = {
             "file": filename,
@@ -1640,6 +1640,10 @@ class ComfyUIPlugin(Star):
             "width": getattr(getattr(self, "api", None), "width", None),
             "height": getattr(getattr(self, "api", None), "height", None),
             "loras": [str(x) for x in (lora_selections or []) if str(x).strip()] if isinstance(lora_selections, (list, tuple, set)) else [],
+            "models": [
+                {"node_id": str(x.get("node_id", "")), "type": str(x.get("type", "")), "name": str(x.get("name", ""))}
+                for x in (models or []) if isinstance(x, dict) and str(x.get("name", "")).strip()
+            ] if isinstance(models, (list, tuple)) else [],
             "source": str(source or ""),
             "user": "",
         }
@@ -1755,6 +1759,7 @@ class ComfyUIPlugin(Star):
                         "width": None,
                         "height": None,
                         "loras": [],
+                        "models": [],
                         "source": "",
                         "user": "",
                     }
@@ -2043,9 +2048,9 @@ class ComfyUIPlugin(Star):
         task.update(status="generating", message="正在生成…")
         try:
             rendered_prompt = self._sanitize_positive_prompt(prompt)
-            img_data, error = await self.api.generate(
+            img_data, error, generation_metadata = await self.api.generate(
                 rendered_prompt, lora_selections=selections, img_width=width, img_height=height,
-                apply_lora_selections=True,
+                apply_lora_selections=True, return_metadata=True,
             )
             if not img_data:
                 task.update(status="failed", message=f"生成失败：{error}")
@@ -2063,8 +2068,14 @@ class ComfyUIPlugin(Star):
                 key = self.api._build_lora_lookup(catalog).get(self.api._normalize_lora_key(selection.get("name")))
                 entry = catalog.get(key, {}) if key else {}
                 lora_labels.append(f"{entry.get('display_name') or selection.get('name')} ({selection.get('strength')}/{selection.get('clip_strength')})")
-            await self._record_generation(filename, rendered_prompt, "WebUI 单次生成", lora_labels)
-            task.update(status="completed", message="生成完成", file=filename, prompt=rendered_prompt, loras=lora_labels)
+            model_snapshot = (generation_metadata or {}).get("models", [])
+            await self._record_generation(
+                filename, rendered_prompt, "WebUI 单次生成", lora_labels, models=model_snapshot
+            )
+            task.update(
+                status="completed", message="生成完成", file=filename, prompt=rendered_prompt,
+                loras=lora_labels, models=model_snapshot,
+            )
             logger.info(f"[ComfyUI] WebUI generation complete user={identity} file={filename}")
         except Exception as exc:
             logger.exception(f"[ComfyUI] WebUI generation failed task={task_id}: {exc}")
@@ -3005,8 +3016,8 @@ class ComfyUIPlugin(Star):
             logger.warning(f"[ComfyUI] 图片预处理失败，按原图上传: {e}")
 
         logger.info(f"[ComfyUI] 🖌️ 图生图开始 | 用户: {event.get_sender_id()} | denoise={denoise} | Prompt: {(prompt or '')[:50]}")
-        img_data, error_msg = await self.api.generate_img2img(
-            prompt, prepared, denoise=denoise, lora_selections=lora_selections
+        img_data, error_msg, generation_metadata = await self.api.generate_img2img(
+            prompt, prepared, denoise=denoise, lora_selections=lora_selections, return_metadata=True
         )
         if not img_data:
             logger.error(f"[ComfyUI] 图生图失败: {error_msg}")
@@ -3019,7 +3030,10 @@ class ComfyUIPlugin(Star):
             fp.write(img_data)
         logger.info(f"[ComfyUI] ✅ 图生图已保存: {img_filename}")
         asyncio.create_task(
-            self._record_generation(img_filename, prompt or "（无描述，直接重绘）", draw_source, lora_selections, event)
+            self._record_generation(
+                img_filename, prompt or "（无描述，直接重绘）", draw_source, lora_selections, event,
+                models=(generation_metadata or {}).get("models", []),
+            )
         )
         self._clear_draw_failures(event)
         image_component = Image.fromFileSystem(str(img_path))
@@ -3982,7 +3996,9 @@ class ComfyUIPlugin(Star):
             prompt = await self._englishize_prompt(event, prompt)
             prompt = self._sanitize_positive_prompt(prompt)
             logger.info(f"[ComfyUI] 🎨 异步生成开始 | Prompt: {prompt[:50]}...")
-            img_data, error_msg = await self.api.generate(prompt, lora_selections=lora_selections)
+            img_data, error_msg, generation_metadata = await self.api.generate(
+                prompt, lora_selections=lora_selections, return_metadata=True
+            )
 
             if not img_data:
                 message = f"❌ 图片生成失败：{error_msg}"
@@ -4006,7 +4022,10 @@ class ComfyUIPlugin(Star):
 
             logger.info(f"[ComfyUI] ✅ 异步图片已保存: {img_filename}")
             asyncio.create_task(
-                self._record_generation(img_filename, prompt, "LLM 自动绘图", lora_selections, event)
+                self._record_generation(
+                    img_filename, prompt, "LLM 自动绘图", lora_selections, event,
+                    models=(generation_metadata or {}).get("models", []),
+                )
             )
 
             image_component = Image.fromFileSystem(str(img_path))
@@ -4123,9 +4142,10 @@ class ComfyUIPlugin(Star):
                     logger.info(f"[ComfyUI] 🎨 [{marker.index}/{prompt_count}] 开始生成: {marker.prompt[:50]}...")
                     marker.prompt = await self._englishize_prompt(event, marker.prompt)
                     marker.prompt = self._sanitize_positive_prompt(marker.prompt)
-                    img_data, error_msg = await self.api.generate(
+                    img_data, error_msg, generation_metadata = await self.api.generate(
                         marker.prompt,
                         lora_selections=marker.lora_selections,
+                        return_metadata=True,
                     )
 
                     if not img_data:
@@ -4152,7 +4172,10 @@ class ComfyUIPlugin(Star):
                     await event.send(event.chain_result([Image.fromFileSystem(str(img_path))]))
                     logger.info(f"[ComfyUI] ✅ [{marker.index}/{prompt_count}] 图片已发送: {img_filename}")
                     asyncio.create_task(
-                        self._record_generation(img_filename, marker.prompt, f"LLM 多图 图片{marker.index}", marker.lora_selections, event)
+                        self._record_generation(
+                            img_filename, marker.prompt, f"LLM 多图 图片{marker.index}",
+                            marker.lora_selections, event, models=(generation_metadata or {}).get("models", []),
+                        )
                     )
 
                 except Exception as e:
@@ -4259,9 +4282,9 @@ class ComfyUIPlugin(Star):
             logger.info(f"[ComfyUI] 🎨 开始生成 | 用户: {event.get_sender_id()} | Prompt: {prompt[:50]}...")
 
             # 调用 API（显式分辨率优先，否则走 image_size 配置/工作流默认）
-            img_data, error_msg = await self.api.generate(
+            img_data, error_msg, generation_metadata = await self.api.generate(
                 prompt, lora_selections=lora_selections,
-                img_width=img_width, img_height=img_height,
+                img_width=img_width, img_height=img_height, return_metadata=True,
             )
 
             if not img_data:
@@ -4284,7 +4307,10 @@ class ComfyUIPlugin(Star):
             
             logger.info(f"[ComfyUI] ✅ 图片已保存: {img_filename}")
             asyncio.create_task(
-                self._record_generation(img_filename, prompt, draw_source, lora_selections, event)
+                self._record_generation(
+                    img_filename, prompt, draw_source, lora_selections, event,
+                    models=(generation_metadata or {}).get("models", []),
+                )
             )
             self._clear_draw_failures(event)
             # 工具已经出过图，抑制同一轮回复里 <pic> 标签的二次自动绘图

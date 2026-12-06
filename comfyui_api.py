@@ -206,6 +206,23 @@ class ComfyUI:
             return "ckpt_name", "Checkpoint"
         return None
 
+    @classmethod
+    def _extract_generation_models(cls, workflow: dict) -> list:
+        """从即将提交的 prompt workflow 提取标准 Checkpoint/UNet 加载器值。"""
+        models = []
+        for node_id, node in (workflow or {}).items():
+            if not isinstance(node, dict):
+                continue
+            spec = cls._model_loader_spec(node)
+            if not spec:
+                continue
+            input_key, model_type = spec
+            inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+            name = inputs.get(input_key)
+            if isinstance(name, str) and name.strip():
+                models.append({"node_id": str(node_id), "type": model_type, "name": name.strip()})
+        return models
+
     async def get_model_switch_context(self) -> dict:
         """读取当前 workflow 加载器及 ComfyUI 对应节点公开的可选模型。"""
         try:
@@ -1506,7 +1523,7 @@ class ComfyUI:
             return prompt, []
         return ", ".join(kept), removed
 
-    def _inject_params(self, workflow, prompt, lora_selections=None, write_prompt=True):
+    def _inject_params(self, workflow, prompt, lora_selections=None, write_prompt=True, apply_lora_selections=False):
         """Inject prompt, optional LoRA selections, steps overrides, and seeds into workflow."""
         if not write_prompt:
             # 原生图生图工作流：只刷新种子与步数覆盖，绝不改写工作流自带的提示词。
@@ -1560,7 +1577,7 @@ class ComfyUI:
                             n_inputs[n_key] = config_neg
                         break
 
-        if self.lora_control_enabled and lora_selections:
+        if (self.lora_control_enabled or apply_lora_selections) and lora_selections:
             applied = self._apply_lora_selections(workflow, lora_selections)
             if applied:
                 logger.info(f"[ComfyUI] applied LoRA selections: {', '.join(applied)}")
@@ -1847,14 +1864,17 @@ class ComfyUI:
         except Exception as e:
             return None, f"上传图片报错: {e}"
 
-    async def generate_img2img(self, prompt, image_path, denoise=0.55, lora_selections=None):
-        """Generate with an input image: upload it, convert the current
+    async def generate_img2img(self, prompt, image_path, denoise=0.55, lora_selections=None, return_metadata=False):
+        """Generate with an input image and optionally return model metadata."""
+        metadata = {"models": []}
 
-        workflow into image-to-image, then submit and wait like generate()."""
+        def _result(image, error):
+            return (image, error, metadata) if return_metadata else (image, error)
+
         try:
             workflow = self._load_workflow()
         except Exception as e:
-            return None, str(e)
+            return _result(None, str(e))
 
         native_image_id = self._find_native_image_node(workflow)
         upload_src, upscale_tmp = image_path, None
@@ -1863,7 +1883,7 @@ class ComfyUI:
         try:
             up_name, err = await self.upload_image(upload_src)
             if not up_name:
-                return None, err
+                return _result(None, err)
         finally:
             if upscale_tmp:
                 try:
@@ -1887,14 +1907,17 @@ class ComfyUI:
             try:
                 self._inject_params(workflow, prompt, resolved_loras)
             except ValueError as exc:
-                return None, str(exc)
+                return _result(None, str(exc))
 
             self._apply_size_override(workflow)
 
             sampler_count, conv_err = self._apply_img2img(workflow, up_name, denoise)
             if conv_err:
-                return None, conv_err
+                return _result(None, conv_err)
             logger.info(f"[ComfyUI] img2img: uploaded={up_name} denoise={denoise} samplers={sampler_count}")
+
+        if return_metadata:
+            metadata["models"] = self._extract_generation_models(workflow)
 
         client_id = str(random.randint(100000, 999999))
         async with aiohttp.ClientSession() as session:
@@ -1902,11 +1925,11 @@ class ComfyUI:
             try:
                 async with session.post(f"{self.url}/prompt", json=payload) as resp:
                     if resp.status != 200:
-                        return None, f"连接 ComfyUI 失败: {resp.status}"
+                        return _result(None, f"连接 ComfyUI 失败: {resp.status}")
                     res_json = await resp.json()
                     prompt_id = res_json.get("prompt_id")
             except Exception as e:
-                return None, f"请求报错: {str(e)}"
+                return _result(None, f"请求报错: {str(e)}")
 
             deadline = time.monotonic() + self.gen_timeout
             while time.monotonic() < deadline:
@@ -1923,7 +1946,7 @@ class ComfyUI:
                     entry = history.get(prompt_id) or {}
                     status = entry.get("status") or {}
                     if status.get("status_str") == "error":
-                        return None, f"工作流执行失败: {status.get('messages') or '未知错误'}"
+                        return _result(None, f"工作流执行失败: {status.get('messages') or '未知错误'}")
                     outputs = entry.get("outputs", {})
                     img_info = None
 
@@ -1946,12 +1969,12 @@ class ComfyUI:
 
                         async with session.get(img_url) as img_res:
                             if img_res.status == 200:
-                                return await img_res.read(), None
-                            return None, "下载图片失败"
+                                return _result(await img_res.read(), None)
+                            return _result(None, "下载图片失败")
 
-                    return None, "工作流执行完成，但未找到输出图片"
+                    return _result(None, "工作流执行完成，但未找到输出图片")
 
-            return None, f"生成超时（已等待 {self.gen_timeout} 秒仍未完成，可在插件配置 workflow_settings.timeout_seconds 调大）"
+            return _result(None, f"生成超时（已等待 {self.gen_timeout} 秒仍未完成，可在插件配置 workflow_settings.timeout_seconds 调大）")
 
     _ASPECT_RATIO_LABELS = (
         (1, 1, "1:1 (Square)"),
@@ -2032,41 +2055,53 @@ class ComfyUI:
             )
         return updated
 
-    async def generate(self, prompt, lora_selections=None, img_width=None, img_height=None):
+    async def generate(self, prompt, lora_selections=None, img_width=None, img_height=None, apply_lora_selections=False, return_metadata=False):
         """Generate an image with the current workflow.
 
         img_width/img_height 为指令显式分辨率，优先于 image_size 配置覆盖；
         两者都未提供且配置覆盖未开启时保持工作流默认分辨率。
+        apply_lora_selections 仅允许调用方显式启用本次生成 LoRA 选择。
+        return_metadata 为历史记录调用方返回本次提交的模型快照，默认保持二元组兼容。
         """
+        metadata = {"models": []}
+
+        def _result(image, error):
+            return (image, error, metadata) if return_metadata else (image, error)
+
         client_id = str(random.randint(100000, 999999))
         try:
             workflow = self._load_workflow()
         except Exception as e:
-            return None, str(e)
+            return _result(None, str(e))
 
-        resolved_loras = self.resolve_lora_selections(lora_selections) if self.lora_control_enabled else []
+        allow_lora_selections = self.lora_control_enabled or bool(apply_lora_selections)
+        resolved_loras = self.resolve_lora_selections(lora_selections) if allow_lora_selections else []
         prompt, injected_hints = self._inject_selected_lora_prompt_hints(str(prompt or ""), resolved_loras)
 
         if injected_hints:
             logger.info(f"[ComfyUI] injected LoRA prompt hints: {', '.join(injected_hints)}")
 
         try:
-            self._inject_params(workflow, prompt, resolved_loras)
+            self._inject_params(
+                workflow, prompt, resolved_loras, apply_lora_selections=bool(apply_lora_selections)
+            )
         except ValueError as exc:
-            return None, str(exc)
+            return _result(None, str(exc))
 
         self._apply_size_override(workflow, img_width, img_height)
+        if return_metadata:
+            metadata["models"] = self._extract_generation_models(workflow)
 
         async with aiohttp.ClientSession() as session:
             payload = {"prompt": workflow, "client_id": client_id}
             try:
                 async with session.post(f"{self.url}/prompt", json=payload) as resp:
                     if resp.status != 200:
-                        return None, f"连接 ComfyUI 失败: {resp.status}"
+                        return _result(None, f"连接 ComfyUI 失败: {resp.status}")
                     res_json = await resp.json()
                     prompt_id = res_json.get("prompt_id")
             except Exception as e:
-                return None, f"请求报错: {str(e)}"
+                return _result(None, f"请求报错: {str(e)}")
 
             deadline = time.monotonic() + self.gen_timeout
             while time.monotonic() < deadline:
@@ -2083,7 +2118,7 @@ class ComfyUI:
                     entry = history[prompt_id] or {}
                     status = entry.get("status") or {}
                     if status.get("status_str") == "error":
-                        return None, f"工作流执行失败: {status.get('messages') or '未知错误'}"
+                        return _result(None, f"工作流执行失败: {status.get('messages') or '未知错误'}")
                     outputs = entry.get("outputs", {})
                     img_info = None
 
@@ -2106,9 +2141,9 @@ class ComfyUI:
 
                         async with session.get(img_url) as img_res:
                             if img_res.status == 200:
-                                return await img_res.read(), None
-                            return None, "下载图片失败"
+                                return _result(await img_res.read(), None)
+                            return _result(None, "下载图片失败")
 
-                    return None, "工作流执行完成，但未找到输出图片"
+                    return _result(None, "工作流执行完成，但未找到输出图片")
 
-            return None, f"生成超时（已等待 {self.gen_timeout} 秒仍未完成，可在插件配置 workflow_settings.timeout_seconds 调大）"
+            return _result(None, f"生成超时（已等待 {self.gen_timeout} 秒仍未完成，可在插件配置 workflow_settings.timeout_seconds 调大）")

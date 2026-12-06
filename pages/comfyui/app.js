@@ -12,6 +12,7 @@
     current: null,   // 当前详情条目
     status: null,
     models: [],
+    modelRequestSeq: 0,
     loras: [],
     maxLoraCount: 4,
     loraStrengthMin: -2,
@@ -177,8 +178,12 @@
         var option = document.createElement("option");
         option.value = name;
         option.textContent = name + (name === loader.current ? "（当前）" : "");
+        option.selected = name === loader.current;
         select.appendChild(option);
       });
+      if (loader.current && (loader.options || []).includes(loader.current)) {
+        select.value = loader.current;
+      }
       if (loader.current && !(loader.options || []).includes(loader.current)) {
         var current = document.createElement("option");
         current.value = loader.current;
@@ -198,7 +203,8 @@
         save.textContent = "保存中…";
         apiPost("page/set-model", { node_id: loader.node_id, model_name: selected }).then(function (r) {
           toast(r.message || "模型已保存");
-          loadModels();
+          return loadModels();
+        }).then(function () {
           loadStatus();
           loadSize();
         }).catch(function (e) {
@@ -225,10 +231,17 @@
   }
 
   function loadModels() {
+    var requestSeq = ++state.modelRequestSeq;
     $("modelsMeta").textContent = "读取模型候选…";
-    apiGet("page/models").then(renderModels).catch(function (e) {
-      $("modelsMeta").textContent = e.message || "模型读取失败";
-      $("modelControls").innerHTML = '<div class="empty">模型读取失败，请稍后刷新。</div>';
+    return apiGet("page/models").then(function (data) {
+      if (requestSeq === state.modelRequestSeq) renderModels(data);
+      return data;
+    }).catch(function (e) {
+      if (requestSeq === state.modelRequestSeq) {
+        $("modelsMeta").textContent = e.message || "模型读取失败";
+        $("modelControls").innerHTML = '<div class="empty">模型读取失败，请稍后刷新。</div>';
+      }
+      return null;
     });
   }
 
@@ -388,7 +401,12 @@
       var open = document.createElement("button");
       open.className = "btn btn-small";
       open.textContent = "在历史中查看";
-      open.addEventListener("click", function () { loadHistory(); loadStatus(); });
+      open.addEventListener("click", function () {
+        open.disabled = true;
+        loadHistory(result.file).then(function () { loadStatus(); }).catch(function (e) {
+          toast("打开历史详情失败：" + (e.message || e));
+        }).finally(function () { open.disabled = false; });
+      });
       box.appendChild(open);
       if (result.loras && result.loras.length) {
         var meta = document.createElement("span");
@@ -557,9 +575,9 @@
   }
 
   /* ---------- 历史 ---------- */
-  function loadHistory() {
+  function loadHistory(targetFile) {
     $("historyGrid").innerHTML = '<div class="empty">加载中…</div>';
-    apiGet("page/history", { limit: 600 }).then(function (data) {
+    return apiGet("page/history", { limit: 600 }).then(function (data) {
       state.history = (data && data.items) || [];
       state.total = (data && data.total) || state.history.length;
       state.shown = 0;
@@ -570,8 +588,26 @@
         return;
       }
       renderMore();
+      if (targetFile) {
+        var targetIndex = state.history.findIndex(function (item) { return item.file === targetFile; });
+        if (targetIndex < 0) {
+          toast("已生成，但该图片未出现在当前历史列表中");
+          return;
+        }
+        while (state.shown <= targetIndex && state.shown < state.history.length) renderMore();
+        var cells = $("historyGrid").querySelectorAll(".h-cell");
+        for (var i = 0; i < cells.length; i++) {
+          if (cells[i].dataset.file === targetFile) {
+            cells[i].scrollIntoView({ behavior: "smooth", block: "center" });
+            openDrawer(state.history[targetIndex]);
+            return;
+          }
+        }
+        toast("历史已刷新，但未找到对应图片卡片");
+      }
     }).catch(function (e) {
       $("historyGrid").innerHTML = '<div class="empty">加载失败：' + escapeHtml(e.message || e) + "</div>";
+      throw e;
     });
   }
 
@@ -587,6 +623,7 @@
   function historyCell(item) {
     var cell = document.createElement("div");
     cell.className = "h-cell";
+    cell.dataset.file = item.file || "";
     var img = document.createElement("img");
     img.loading = "lazy";
     img.alt = item.file || "";
@@ -612,6 +649,10 @@
     $("dTime").textContent = fmtTime(item.ts);
     $("dPrompt").textContent = item.prompt || "（未记录，历史遗留图片）";
     $("dWorkflow").textContent = item.workflow || "—";
+    var models = Array.isArray(item.models) ? item.models : [];
+    $("dModel").textContent = models.length ? models.map(function (model) {
+      return (model.type ? model.type + "：" : "") + (model.name || "");
+    }).filter(Boolean).join("、") : "未记录（旧历史或非标准加载器）";
     $("dLora").textContent = item.loras && item.loras.length ? item.loras.join("、") : "—";
     $("dSource").textContent = item.source || "—";
     $("dUser").textContent = item.user || "—";
