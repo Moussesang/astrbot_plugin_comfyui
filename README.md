@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 图片反推 tag · 让 LLM 当你的分镜导演**
 
-`v3.1.1` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v3.1.2` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -490,6 +490,12 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 ---
 
 ## 十、更新日志
+
+### v3.1.2
+
+- **修复 Krea2 家族模型被整片隐藏。** 家族判定里重名（anime）与产品线（krea2）两张标记表同时命中时，旧代码只看文件名是否以 `.json` 结尾就下结论：工作流名以 `.json` 结尾时一律判 `anime`，于是名字里带 `Anything` 的 Krea2 工作流（内置的 `Krea2-Anything2Real-V3_api.json` 就是）被算成 anime 家族，模型选择器里只剩 anima / MiaoMiao 那批候选，`Krea-2\` 目录下的模型一个都看不到。现在改成**按标记出现位置判主次**：`Krea2-Anything2Real-V3_api.json` 产品线写在前面 → `krea2`，`Anime_Krea2_workflow.json` 画风写在前面 → 仍是 `anime`；模型文件（非 `.json`）里产品线一律优先，`Krea2-krea2Anime_v15_int8_convrot.safetensors` 稳定归 `krea2`。修改点 `comfyui_api.py` 的 `_model_family`。
+- **实测结果**：用内置 Krea2 工作流拉一遍 UNETLoader 候选，34 项里保留 14 项，正好是 `Krea-2\` 目录下全部 14 个 UNet（含 `Krea-2\放大\` 子目录里的 Krea2 / seedvr2），当前在用的 `Krea-2\Krea2-ultra_v16_int8_convrot.safetensors` 也在其中；修复前同一工作流只剩 13 项 anima / MiaoMiao 候选、`Krea-2\` 一个都不剩。
+- 新增两条回归：`tests/test_model_switch.py` 的 `test_workflow_name_mentioning_anything_keeps_krea2_family`（名字带 `Anything` 的 Krea2 工作流判 `krea2`，而画风写在前的 Anime 工作流仍判 `anime`）与 `test_krea2_workflow_lists_krea2_models`（Krea2 工作流下 Krea2 候选全部保留、anima 与未知模型照旧被过滤），该文件累计 16 项全部通过。前端 `pages/comfyui/app.js` 没有第二套家族逻辑，无需改动。
 
 ### v3.1.1
 
