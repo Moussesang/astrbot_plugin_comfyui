@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 图片反推 tag · 让 LLM 当你的分镜导演**
 
-`v3.1.2` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v3.1.3` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -491,6 +491,13 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 
 ## 十、更新日志
 
+### v3.1.3
+
+- **修复 think 兜底永远取不到 tags。** 从模型正文里抠 `<think>` 块的正则被写成了 `r"oppablethink>(.*?)</think>"`（多了一段 `oppable`），实际永远匹配不到任何内容，于是「用户点名要画、模型把 tags 写在 think 里」这一整条兜底路径长期是死的。现在改为 `r"<think[^>]*>(.*?)</think>"`，同时兼容 `<think type="plan">` 这类带属性的写法；无 `prompt:` / `tags:` / `提示词:` 标注的 think 内容仍然按 v2.9.5 的收敛规则丢弃，不会再把思考过程当提示词送出。
+- **启动时不再无条件重写 `_conf_schema.json`。** 工作流列表回写只影响 WebUI 下拉候选，但旧代码每次初始化都直接覆盖插件安装目录里的 schema 文件，且是就地写：一旦写入中途失败（断电、文件被杀软占用），下次加载会因为「插件配置 schema 不是有效的 JSON」整个插件起不来。现在先比对 `options` / `enum` 与当前工作流列表，**内容一致就完全跳过写盘**；确实需要更新时先写同目录 `.tmp`、`flush` + `fsync`、再用 `os.replace` 原子替换，异常只记 error 日志不影响初始化。
+- **绘图失败状态不再每轮污染 System Prompt。** `_inject_draw_failure_context` 原本把带时间戳的失败原因拼到 `system_prompt` 末尾，而那条注入每轮都可能变化，等于每轮改一次提示词前缀，上下文缓存命中率被打掉。现在优先把状态块放进 `req.extra_user_content_parts` 并 `mark_as_temp()`（只在本轮生效、不写回历史），只有宿主不支持时才回退到旧的 system 注入；同时删掉了 `hasattr(req, "add_user_text")` 这个死分支——`add_user_text` 在 AstrBot 核心里根本不存在，那个 if 从来没进去过。
+- **删除每轮就地改写 `conversation.history` 的清理逻辑。** `_clean_pic_tags_from_req` 在 `discard_prompt_from_history` 开启时，会在 LLM 请求钩子里直接改 `req.conversation.history` 里的助手消息。但主路径下 `req.contexts` 来自事件存储（`astr_agent_runtime/main_agent/request.py` 的 `req.contexts = conversation.content or []`），改这份 legacy 快照既不影响本轮请求、也基本不会落库，纯粹多一次写盘风险；真正负责清理的是回合结束后的 `_cleanup_history_prompts`（`on_decorating_result`，走 `conv_mgr.update_conversation` 正规路径），两处重复。in-flight 那份已删除，`disable_prompt_from_history` 的行为保持由回合后清理负责。
+- **回归验证**：`tests/test_model_switch.py` 16 项、`tests/test_workflow_exclude.py` 6 项、`tests/test_tag_reverse_cmd.py` 15 项、`tests/test_tag_reverse.py` 11 项，以及 `test_backup_prune.py` / `test_cancel_task.py` / `test_img2img_workflow.py` 全部通过；think 正则另做四组用例（内联 `<think>`、带属性 `<think type="plan">`、无标注行、无 think 块）确认新旧行为差异。私有 `llm_settings.system_prompt`（含能力声明段与 NSFW 内容）本次完全未触碰。
 ### v3.1.2
 
 - **修复 Krea2 家族模型被整片隐藏。** 家族判定里重名（anime）与产品线（krea2）两张标记表同时命中时，旧代码只看文件名是否以 `.json` 结尾就下结论：工作流名以 `.json` 结尾时一律判 `anime`，于是名字里带 `Anything` 的 Krea2 工作流（内置的 `Krea2-Anything2Real-V3_api.json` 就是）被算成 anime 家族，模型选择器里只剩 anima / MiaoMiao 那批候选，`Krea-2\` 目录下的模型一个都看不到。现在改成**按标记出现位置判主次**：`Krea2-Anything2Real-V3_api.json` 产品线写在前面 → `krea2`，`Anime_Krea2_workflow.json` 画风写在前面 → 仍是 `anime`；模型文件（非 `.json`）里产品线一律优先，`Krea2-krea2Anime_v15_int8_convrot.safetensors` 稳定归 `krea2`。修改点 `comfyui_api.py` 的 `_model_family`。

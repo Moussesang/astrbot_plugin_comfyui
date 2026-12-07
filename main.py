@@ -30,6 +30,12 @@ try:
     from astrbot.api.web import request as _plugin_web_request
 except Exception:
     _plugin_web_request = None
+
+# 临时内容块：用于把本轮一次性状态挂到用户消息尾部而不写回历史
+try:
+    from astrbot.core.agent.message import TextPart as _TextPart
+except Exception:
+    _TextPart = None
 try:
     from PIL import Image as PILImage
     HAS_PIL = True
@@ -58,7 +64,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "3.0.2",
+    "3.1.3",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -310,12 +316,24 @@ class ComfyUIPlugin(Star):
                 data = json.load(f)
 
             target = data['workflow_settings']['items']['json_file']
+            if target.get('options') == files and target.get('enum') == files:
+                # 内容没变就不落盘：避免每次启动都改写插件目录文件，
+                # 也避免无意义的 mtime 变动把配置目录卷进备份/同步差异。
+                logger.debug(f"[ComfyUI] 工作流列表未变化，跳过写回: {len(files)} 个可用")
+                return
+
             target['options'] = files
             target['enum'] = files
-        
-            with open(schema_path, 'w', encoding='utf-8') as f:
+
+            # 原子写：先写同目录临时文件再 os.replace 覆盖，
+            # 写坏中途不会留下半截 JSON（schema 损坏会导致插件整个加载失败）。
+            tmp_path = schema_path.with_name(schema_path.name + '.tmp')
+            with open(tmp_path, 'w', encoding='utf-8') as f:
                 json.dump(data, f, indent=2, ensure_ascii=False)
-        
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, schema_path)
+
             logger.info(f"[ComfyUI] 🔄 工作流列表已更新: {len(files)} 个可用")
 
         except Exception as e:
@@ -490,16 +508,24 @@ class ComfyUIPlugin(Star):
         if not status_text:
             return
 
-        if hasattr(req, "add_user_text"):
+        # 走 provider 的临时内容块：只随本轮请求发出，不写回历史。
+        # 直接改写 req.system_prompt 会把每轮都在变的时间戳拼进 system 尾部，
+        # 让上游的提示词前缀缓存（system 段）逐轮失效。
+        injected = False
+        parts = getattr(req, "extra_user_content_parts", None)
+        if _TextPart is not None and isinstance(parts, list):
             try:
-                req.add_user_text(
-                    status_text,
-                    slot="comfyui_draw_status",
-                    after="system_reminder",
-                )
-            except Exception:
-                req.add_user_text(status_text, slot="comfyui_draw_status")
-        else:
+                part = _TextPart(text=status_text)
+                mark_temp = getattr(part, "mark_as_temp", None)
+                if callable(mark_temp):
+                    part = mark_temp()
+                parts.append(part)
+                injected = True
+            except Exception as e:
+                logger.warning(f"[ComfyUI] 临时内容块注入失败，回退 system 注入: {e}")
+
+        if not injected:
+            # 兼容没有临时内容块能力的旧版 AstrBot
             current_prompt = getattr(req, "system_prompt", "") or ""
             req.system_prompt = f"{current_prompt}\n\n{status_text}".strip()
 
@@ -507,7 +533,7 @@ class ComfyUIPlugin(Star):
 
     @filter.on_llm_request(priority=100)
     async def inject_system_prompt(self, event: AstrMessageEvent, req):
-        """注入系统提示词 + 清理历史中的绘图提示词"""
+        """注入系统提示词与绘图失败状态（历史清理在回合结束后进行）"""
         try:
             # P3b：事件循环线程外预热 LoRA 目录扫描缓存，避免首轮绘图时同步扫描阻塞主循环
             await self.api.warm_lora_context_async()
@@ -529,49 +555,11 @@ class ComfyUIPlugin(Star):
         except Exception as e:
             logger.error(f"[ComfyUI] 注入绘图失败状态异常: {e}")
 
-        # 清理历史中的绘图提示词
-        if self.discard_prompt_from_history:
-            try:
-                self._clean_pic_tags_from_req(req)
-            except Exception as e:
-                logger.error(f"[ComfyUI] 清理提示词异常: {e}")
-
-    def _clean_pic_tags_from_req(self, req):
-        """从请求的 conversation.history 中清理 <pic> 标签"""
-        conversation = getattr(req, "conversation", None)
-        if conversation is None:
-            logger.warning("[ComfyUI] 🗑️ req.conversation 不存在，跳过清理")
-            return
-
-        history_raw = getattr(conversation, "history", None)
-        if not history_raw:
-            return
-
-        try:
-            history = json.loads(history_raw) if isinstance(history_raw, str) else history_raw
-        except (json.JSONDecodeError, TypeError):
-            return
-
-        if not isinstance(history, list):
-            return
-
-        cleaned = 0
-        for entry in history:
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("role") != "assistant":
-                continue
-            content = entry.get("content", "")
-            if isinstance(content, str):
-                stripped = self._strip_comfy_control_tags(content, remove_think=True)
-                if self._find_pic_prompt_matches(content) or "<lora " in content.lower():
-                    entry["content"] = stripped
-                    cleaned += 1
-
-        if cleaned:
-            # 写回 conversation.history
-            conversation.history = json.dumps(history, ensure_ascii=False)
-            logger.info(f"[ComfyUI] 🗑️ 已从 conversation.history 中清理 {cleaned} 条消息的绘图提示词")
+        # 历史里的绘图标签由回合结束后的 on_decorating_result(_cleanup_history_prompts)
+        # 走 conversation_manager.update_conversation 统一清理。
+        # 这里不再就地改写 req.conversation.history：主路径下 req.contexts 取自事件
+        # 存储（astr_agent_runtime/main_agent/request.py:399），改 legacy 快照既不影响
+        # 本轮请求也不落库，属于重复劳动 + 徒增一份历史写回竞态。
 
     @staticmethod
     def _is_workflow_aux_file(filename: str) -> bool:
@@ -4373,7 +4361,7 @@ class ComfyUIPlugin(Star):
             if self._user_requests_draw(event):
                 reasoning_text = getattr(resp, "reasoning_content", None) or ""
                 think_blocks = re.findall(
-                    r"oppablethink>(.*?)</think>",
+                    r"<think[^>]*>(.*?)</think>",
                     full_text or "",
                     flags=re.DOTALL | re.IGNORECASE,
                 )
