@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 图片反推 tag · 让 LLM 当你的分镜导演**
 
-`v3.1.3` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v3.1.4` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -490,6 +490,13 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 ---
 
 ## 十、更新日志
+
+### v3.1.4
+
+- **新增 `llm_settings.inject_mode` 开关，把「提示词走哪条注入通道」变成可选项。** 市场审核建议把这段绘图系统提示词从 `req.system_prompt` 挪到 `req.extra_user_content_parts` + `mark_as_temp()`。本版把这个建议做成了一个**配置项**，默认值 `system` 保持 v3.1.3 的原有行为，需要时可以把值改成 `temp_parts` 走审核建议的通道；宿主版本不支持临时内容块时自动回退 system 注入，不会丢提示词。
+- **为什么默认仍然是 `system`。** 三条实测结论：① AstrBot 的 LLM 请求钩子在 `builder.py` 里排在 `system_prompt` 组装完成之后（人格、安全指令、子代理、工具模式提示词都先拼完才轮到插件），插件只是往 system 尾部追加，**system 开头那段逐字节不变，上游的前缀缓存照常命中**；② 这段提示词实测 6242 字，全文没有 `{time}` / `{date}` / `strftime` / 星期 / 日期等任何随时间变化的字段，配合「已存在则不重复追加」的判重，同一会话里注入内容逐轮完全一致；③ `lora_control.enabled` 默认关闭，LoRA 目录清单根本不会进这段文本。反过来，把静态提示词搬到 `extra_user_content_parts` 会被拼到用户发言之后（历史尾部），从「可缓存前缀」变成「每轮都要重算的尾段」，同时指令权重低于 system 位置，属于反向优化。
+- **易变内容仍然走临时内容块。** 真正会逐轮变化的是绘图失败状态（带 `HH:MM:SS` 时间戳），它在 v3.1.3 已经改走 `extra_user_content_parts` + `mark_as_temp()`，本版把这段逻辑抽成 `_append_temp_content_part()` 与 `inject_mode` 共用，行为不变。
+- **回归验证**：`tests/test_model_switch.py` 16 项、`tests/test_workflow_exclude.py` 6 项、`tests/test_tag_reverse_cmd.py` 15 项、`tests/test_tag_reverse.py` 11 项，以及 `test_backup_prune.py` / `test_cancel_task.py` / `test_img2img_workflow.py` 全部通过；另做 `inject_mode` 双模式对照（默认 `system` 时拼接结果与 v3.1.3 逐字节一致、`temp_parts` 时不改 `system_prompt` 而是追加临时内容块、宿主无该能力时回退 system）。私有 `llm_settings.system_prompt`（6242 字，含能力声明段与 NSFW 内容）与本地工作流枚举本次完全未触碰，同步前后 SHA-256 一致。
 
 ### v3.1.3
 

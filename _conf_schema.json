@@ -221,6 +221,17 @@
         "type": "bool",
         "default": false,
         "hint": "工具直发路线受 AstrBot 核心限制：工具直发后 Agent 轮次立即结束，不会补文字回复。/画 指令不受此开关影响"
+      },
+      "inject_mode": {
+        "title": "系统提示词注入方式",
+        "description": "决定本插件的绘图系统提示词走哪条注入通道。system：追加到请求 system 段尾部，前缀稳定可命中上游缓存（默认，推荐）；temp_parts：改用 provider 临时内容块（extra_user_content_parts + mark_as_temp），仅随本轮请求发出、不写回历史",
+        "type": "string",
+        "default": "system",
+        "options": [
+          "system",
+          "temp_parts"
+        ],
+        "hint": "system 模式把提示词接在人格与内置指令之后，system 开头逐字节不变，前缀缓存可正常命中；temp_parts 模式下提示词改挂在用户发言之后，不会命中 system 前缀缓存，且指令权重低于 system 位置，一般不建议切换"
       }
     }
   },

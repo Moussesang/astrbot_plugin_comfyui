@@ -64,7 +64,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "3.1.3",
+    "3.1.4",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -168,6 +168,12 @@ class ComfyUIPlugin(Star):
         )
         self.lora_control_conf = llm_settings.get("lora_control", {}) or {}
         self.lora_control_enabled = bool(self.lora_control_conf.get("enabled", False))
+        # 系统提示词注入方式：system（默认，追加到 system 尾部，前缀可缓存）/
+        # temp_parts（走 provider 临时内容块 extra_user_content_parts，仅随本轮发出）
+        self.inject_mode = str(llm_settings.get("inject_mode", "system") or "system").strip().lower()
+        if self.inject_mode not in ("system", "temp_parts"):
+            logger.warning(f"[ComfyUI] 未知的 inject_mode={self.inject_mode!r}，回退为 system")
+            self.inject_mode = "system"
         if self.discard_prompt_from_history:
             logger.info("[ComfyUI] 🗑️ 绘图提示词历史丢弃: 开启")
         if self.force_draw_when_no_prompt:
@@ -511,25 +517,37 @@ class ComfyUIPlugin(Star):
         # 走 provider 的临时内容块：只随本轮请求发出，不写回历史。
         # 直接改写 req.system_prompt 会把每轮都在变的时间戳拼进 system 尾部，
         # 让上游的提示词前缀缓存（system 段）逐轮失效。
-        injected = False
-        parts = getattr(req, "extra_user_content_parts", None)
-        if _TextPart is not None and isinstance(parts, list):
-            try:
-                part = _TextPart(text=status_text)
-                mark_temp = getattr(part, "mark_as_temp", None)
-                if callable(mark_temp):
-                    part = mark_temp()
-                parts.append(part)
-                injected = True
-            except Exception as e:
-                logger.warning(f"[ComfyUI] 临时内容块注入失败，回退 system 注入: {e}")
-
+        injected = self._append_temp_content_part(req, status_text)
         if not injected:
+            logger.warning("[ComfyUI] 临时内容块不可用，绘图失败状态回退 system 注入")
             # 兼容没有临时内容块能力的旧版 AstrBot
             current_prompt = getattr(req, "system_prompt", "") or ""
             req.system_prompt = f"{current_prompt}\n\n{status_text}".strip()
 
         logger.info("[ComfyUI] 已向本轮 LLM 请求注入最近绘图失败状态")
+
+    def _append_temp_content_part(self, req, text: str) -> bool:
+        """把一个仅本轮可见的文本块挂到 req.extra_user_content_parts。
+
+        返回 True 表示已挂上；False 表示当前 AstrBot 版本不支持，调用方需自行回退。
+        mark_as_temp() 等价于审核意见里的 make_as_temp()：该块只随本轮请求发出，
+        不写回历史，因此既不会污染上下文，也不会撑长持久化的对话。
+        """
+        if not text:
+            return False
+        parts = getattr(req, "extra_user_content_parts", None)
+        if _TextPart is None or not isinstance(parts, list):
+            return False
+        try:
+            part = _TextPart(text=text)
+            mark_temp = getattr(part, "mark_as_temp", None)
+            if callable(mark_temp):
+                part = mark_temp()
+            parts.append(part)
+            return True
+        except Exception as e:
+            logger.warning(f"[ComfyUI] 临时内容块注入失败: {e}")
+            return False
 
     @filter.on_llm_request(priority=100)
     async def inject_system_prompt(self, event: AstrMessageEvent, req):
@@ -542,10 +560,18 @@ class ComfyUIPlugin(Star):
             if my_prompt:
                 current_prompt = getattr(req, "system_prompt", "") or ""
                 if my_prompt not in current_prompt:
-                    if current_prompt:
-                        req.system_prompt = f"{current_prompt}\n\n{my_prompt}".strip()
-                    else:
-                        req.system_prompt = my_prompt
+                    injected_temp = False
+                    if self.inject_mode == "temp_parts":
+                        injected_temp = self._append_temp_content_part(req, my_prompt)
+                        if injected_temp:
+                            logger.debug("[ComfyUI] 系统提示词已按 inject_mode=temp_parts 注入临时内容块")
+                        else:
+                            logger.warning("[ComfyUI] temp_parts 注入不可用，本次回退 system 注入")
+                    if not injected_temp:
+                        if current_prompt:
+                            req.system_prompt = f"{current_prompt}\n\n{my_prompt}".strip()
+                        else:
+                            req.system_prompt = my_prompt
 
         except Exception as e:
             logger.error(f"[ComfyUI] 注入提示词异常: {e}")
