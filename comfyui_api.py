@@ -310,9 +310,17 @@ class ComfyUI:
         has_anime = bool(ComfyUI._ANIME_MARKERS.search(text))
         has_krea2 = bool(ComfyUI._KREA2_MARKERS.search(text))
         if has_anime and has_krea2:
-            # 「Krea2 是产品线、Anime 是画风」：工作流名把风格写在前面（Anime_Krea2.json），
-            # 模型名把产品线写在前面（Krea2-krea2Anime_v15.safetensors），各认自己那段。
-            return "anime" if text.endswith(".json") else "krea2"
+            # 「Krea2 是产品线，Anime/Anything 只是画风」：两者同时出现时按出现位置判主次，
+            # 谁写在前面谁说了算。模型名里产品线总在前（Krea2-krea2Anime_v15.safetensors），
+            # 工作流名两种习惯都有：Krea2-Anything2Real-V3_api.json 产品线在前，
+            # Anime_Krea2_workflow.json 老习惯把画风写在前面 —— 不能一律按扩展名猜。
+            if not text.endswith(".json"):
+                return "krea2"
+            anime_at = ComfyUI._ANIME_MARKERS.search(text)
+            krea_at = ComfyUI._KREA2_MARKERS.search(text)
+            if anime_at and krea_at:
+                return "krea2" if krea_at.start() < anime_at.start() else "anime"
+            return "anime"
         if has_anime:
             return "anime"
         if has_krea2:

@@ -50,6 +50,13 @@ class ModelFamilyTests(unittest.TestCase):
         ):
             self.assertEqual(ComfyUI._model_family(name), "krea2", name)
 
+    def test_workflow_name_mentioning_anything_keeps_krea2_family(self):
+        """Krea2-Anything2Real 这种工作流名同时命中 anything 和 krea2，产品线写在前面就该判 krea2。"""
+        self.assertEqual(ComfyUI._model_family("Krea2-Anything2Real-V3_api.json"), "krea2")
+        self.assertEqual(ComfyUI._model_family("Krea2_Anything2Real.json"), "krea2")
+        # 反过来，anything/anime 写在前面时仍然算 anime，不能把 anime 工作流抢过来。
+        self.assertEqual(ComfyUI._model_family("Anything_anime_v1.json"), "anime")
+
     def test_miaomiao_ani_variants_are_anime_family(self):
         """MiaoMiao 系把 Anima / Anime / Ani 混着命名，都要落到 anime 家族可用的集合里。"""
         accepted = {"anime"} | set(ComfyUI._FAMILY_SIBLINGS["anime"])
@@ -108,6 +115,53 @@ class ModelSwitchTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("mystery_model.safetensors", context["loaders"][0]["options"])
         self.assertEqual(context["loaders"][1]["current"], "realistic_v1.safetensors")
         self.assertNotIn("realistic_v1.safetensors", context["loaders"][0]["options"])
+
+    async def test_krea2_workflow_lists_krea2_models(self):
+        """Krea2-Anything2Real 工作流必须列出 Krea-2 目录下的模型，当前在用的那个不能掉。"""
+        self.api.wf_filename = "Krea2-Anything2Real-V3_api.json"
+        self.api.workflow_path = self.workflow_dir / self.api.wf_filename
+        self.api._load_workflow = lambda *args, **kwargs: {
+            "358": {"class_type": "UNETLoader", "inputs": {"unet_name": "Krea-2\\Krea2-ultra_v16_int8_convrot.safetensors"}},
+            "353": {"class_type": "Krea2OstrisEditModelPatch", "inputs": {"model": ["358", 0]}},
+        }
+        candidates = [
+            "Krea-2\\Krea2-ultra_v16_int8_convrot.safetensors",
+            "Krea-2\\krea2_turbo_int8_convrot.safetensors",
+            "Krea-2\\放大\\seedvr2_7b_int8_convrot.safetensors",
+            "Anima\\anima-base-v1.0.safetensors",
+            "miaomiao\\MiaoMiao_Anima_lh3d_1.2_n.safetensors",
+            "qwen_image_2.1_turbo_int8_convrot.safetensors",
+        ]
+        response_by_url = {
+            "http://comfy.invalid/object_info/UNETLoader": {"UNETLoader": {"input": {"required": {"unet_name": [candidates]}}}},
+        }
+
+        class Response:
+            def __init__(self, data): self.status, self.data = 200, data
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            async def json(self, **kwargs): return self.data
+
+        class Session:
+            def __init__(self, **kwargs): pass
+            async def __aenter__(self): return self
+            async def __aexit__(self, *args): return False
+            def get(self, url): return Response(response_by_url[url])
+
+        with patch("comfyui_api.aiohttp.ClientSession", Session):
+            context = await self.api.get_model_switch_context()
+        loader = context["loaders"][0]
+        self.assertEqual(loader["family"], "krea2")
+        self.assertEqual(loader["family_group"], ["krea2"])
+        self.assertTrue(loader["filtered"])
+        self.assertEqual(loader["current"], "Krea-2\\Krea2-ultra_v16_int8_convrot.safetensors")
+        self.assertIn(loader["current"], loader["options"])
+        self.assertIn("Krea-2\\krea2_turbo_int8_convrot.safetensors", loader["options"])
+        self.assertIn("Krea-2\\放大\\seedvr2_7b_int8_convrot.safetensors", loader["options"])
+        self.assertNotIn("Anima\\anima-base-v1.0.safetensors", loader["options"])
+        self.assertNotIn("miaomiao\\MiaoMiao_Anima_lh3d_1.2_n.safetensors", loader["options"])
+        self.assertNotIn("qwen_image_2.1_turbo_int8_convrot.safetensors", loader["options"])
+        self.assertEqual(loader["excluded_count"], 3)
 
     async def test_unknown_workflow_name_shows_every_candidate(self):
         """工作流名看不出家族时不能按当前模型名猜，否则会把别的家族整片藏起来。"""
