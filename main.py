@@ -64,7 +64,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "3.1.4",
+    "3.1.5",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -3630,9 +3630,13 @@ class ComfyUIPlugin(Star):
                 continue
         return images
 
+    # 单条聊天消息的长度上限（QQ 单条约 1300 字上限）；超长结果按行切分成多条消息连续发出，
+    # 保证全部 tag 都能到达聊天窗口，不再降级成「只看分类数量」。
+    _TAG_REVERSE_CHUNK_LIMIT = 1300
+
     @staticmethod
-    def _format_tag_reverse(payload: dict, limit: int = 1800) -> str:
-        """把反推结果排成聊天可读的分段文本；超长时只留分类计数。"""
+    def _format_tag_reverse(payload: dict) -> str:
+        """把反推结果排成聊天可读的分段文本；始终输出全部 tag，不做截断。"""
         categories = payload.get("categories") or []
         tags = payload.get("tags") or []
         elapsed = payload.get("elapsed")
@@ -3656,19 +3660,42 @@ class ComfyUIPlugin(Star):
             lines.append("（没有识别到 tag）")
             return "\n".join(lines)
 
-        text = "\n".join(lines + body)
-        if len(text) <= limit:
-            return text
+        return "\n".join(lines + body)
 
-        brief = [
-            f"{item.get('label', '')}({len(item.get('tags') or [])})"
-            for item in categories
-            if item.get("tags")
-        ]
-        lines.append(" · ".join(brief))
-        lines.append("")
-        lines.append("（结果较长，仅显示各分类数量；请到 WebUI 反推页查看完整 tag）")
-        return "\n".join(lines)
+    @classmethod
+    def _split_chat_text(cls, text: str, limit: int = 0) -> list:
+        """按行把长文本切成多条消息，尽量不拆散单个 tag 行。"""
+        limit = limit or cls._TAG_REVERSE_CHUNK_LIMIT
+        text = text or ""
+        if limit <= 0 or len(text) <= limit:
+            return [text] if text else []
+
+        chunks = []
+        buf = ""
+        for line in text.split("\n"):
+            while len(line) > limit:
+                if buf:
+                    chunks.append(buf)
+                    buf = ""
+                # 优先在 tag 之间的 ", " 处断开，避免把一个 tag 切成两半；
+                # 找不到合适断点再硬切，保证拼回后与原文完全一致。
+                cut = line.rfind(", ", 0, max(1, limit - 2))
+                if cut >= limit // 2:
+                    chunks.append(line[: cut + 2])
+                    line = line[cut + 2 :]
+                else:
+                    chunks.append(line[:limit])
+                    line = line[limit:]
+            if not buf:
+                buf = line
+            elif len(buf) + 1 + len(line) <= limit:
+                buf = f"{buf}\n{line}"
+            else:
+                chunks.append(buf)
+                buf = line
+        if buf:
+            chunks.append(buf)
+        return [chunk for chunk in chunks if chunk]
 
     @filter.command("反推", alias={"comfy_tag", "反推tag", "taging"})
     async def cmd_tag_reverse(self, event: AstrMessageEvent):
@@ -3734,7 +3761,8 @@ class ComfyUIPlugin(Star):
             f"[ComfyUI] ✅ 反推完成 | 用户: {event.get_sender_id()} "
             f"| tags={len(payload.get('tags') or [])}"
         )
-        yield event.plain_result(self._format_tag_reverse(payload))
+        for chunk in self._split_chat_text(self._format_tag_reverse(payload)):
+            yield event.plain_result(chunk)
 
     @filter.command("comfy_save")
     async def cmd_comfy_save(self, event: AstrMessageEvent):

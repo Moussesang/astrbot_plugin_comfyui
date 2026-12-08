@@ -300,12 +300,34 @@ class TestFormat(unittest.TestCase):
         # 空分类不出现
         self.assertNotIn("分类5(", text)
 
-    def test_truncated_output(self):
+    def test_long_output_keeps_all_tags(self):
+        """长结果也必须输出全部 tag，不再降级成分类计数。"""
         payload = self.payload(n=200)
-        text = plugin_main.ComfyUIPlugin._format_tag_reverse(payload, limit=200)
-        self.assertIn("仅显示各分类数量", text)
-        self.assertLess(len(text), 600)
-        self.assertIn("分类0(200)", text)
+        text = plugin_main.ComfyUIPlugin._format_tag_reverse(payload)
+        self.assertNotIn("仅显示各分类数量", text)
+        self.assertNotIn("WebUI", text)
+        for idx in range(3):
+            for i in range(200):
+                self.assertIn(f"tag{idx}_{i}", text)
+        self.assertGreater(len(text), 1800)
+
+    def test_split_chat_text_chunks(self):
+        """超长文本按行切成多条，拼回去不丢内容。"""
+        lines = [f"L{i}:" + ",".join(f"tag{i}_{j}" for j in range(20)) for i in range(40)]
+        raw = "\n".join(lines)
+        chunks = plugin_main.ComfyUIPlugin._split_chat_text(raw, limit=1300)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 1300)
+        self.assertEqual("\n".join(chunks), raw)
+
+    def test_split_single_overlong_line(self):
+        raw = ",".join(f"tag{i}" for i in range(900))
+        chunks = plugin_main.ComfyUIPlugin._split_chat_text(raw, limit=1300)
+        self.assertGreater(len(chunks), 1)
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), 1300)
+        self.assertEqual("".join(chunks), raw)
 
     def test_empty_payload(self):
         text = plugin_main.ComfyUIPlugin._format_tag_reverse({"categories": [], "tags": []})
