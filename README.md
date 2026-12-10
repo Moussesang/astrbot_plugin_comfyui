@@ -496,7 +496,7 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 - **`/反推` 不再把结果甩回 WebUI。** 旧版在 tag 数量多时走降级分支，只回一行「各分类数量」并提示「请到 WebUI 反推页查看完整 tag」，实际等于没有结果。现在 `_format_tag_reverse` 去掉 `limit` 形参与降级逻辑，**始终返回全部 tag**，按分类分组原样输出。
 - **超长内容按 1300 字分段发送。** QQ 单条消息约 1300 字上限，新增类常量 `_TAG_REVERSE_CHUNK_LIMIT = 1300` 与 `_split_chat_text()`：按行装段，单行本身超限时**优先在该行的 tag 分隔符 `, ` 处断开**，实在没有分隔符才硬切，保证不把一个 tag 切成两半；调用点改为逐段 `yield event.plain_result(chunk)`，一条 `/反推` 会连续发出多条消息。
 - **切分可逆**：所有分段重新拼接后与原文逐字节相同（`test_split_chat_text_chunks` / `test_split_single_overlong_line` 断言 `"".join(chunks) == text`），不会因为分段丢 tag 或多出字符。
-- **回归验证**：`tests/test_tag_reverse_cmd.py` 17 项（新增 `test_long_output_keeps_all_tags`，200 tag 场景断言全部 tag 都在、正文不含「仅显示各分类数量」与「WebUI」、长度 > 1800），以及 `test_model_switch.py` 16 项、`test_workflow_exclude.py` 6 项、`test_tag_reverse.py` 11 项、`test_backup_prune.py` / `test_cancel_task.py` / `test_img2img_workflow.py` 全部通过。420 tag 的真实结构模拟拆成 4 段、最长 1271 字。私有 `llm_settings.system_prompt`（6242 字，含能力声明段与 NSFW 内容）与本地工作流枚举本次完全未触碰，同步前后 SHA-256 一致。
+- **回归验证**：`tests/test_tag_reverse_cmd.py` 17 项（新增 `test_long_output_keeps_all_tags`，200 tag 场景断言全部 tag 都在、正文不含「仅显示各分类数量」与「WebUI」、长度 > 1800），以及 `test_model_switch.py` 16 项、`test_workflow_exclude.py` 6 项、`test_tag_reverse.py` 11 项、`test_backup_prune.py` / `test_cancel_task.py` / `test_img2img_workflow.py` 全部通过。420 tag 的真实结构模拟拆成 4 段、最长 1271 字。
 
 ### v3.1.4
 
