@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 图片反推 tag · 让 LLM 当你的分镜导演**
 
-`v3.1.5` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v3.1.6` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -490,6 +490,15 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 ---
 
 ## 十、更新日志
+
+### v3.1.6
+
+- **修复模型把内部 parts 结构整段泄露到聊天。** 部分模型的部署没有把思考与正文分字段返回，而是把内部的 parts 列表按 Python repr 当成正文吐出来，形如 `[{'type': 'think', 'think': '…'}, {'type': 'text', 'text': '给了。'}]`。旧解析链只认 `<think>` / `<pic>` 标签，这种文本里一个控制标签都没有，`_extract_prompt_before_filter` 的唯一写回分支 `if cleaned_text != full_text:` 不成立，脏串原样留在 `completion_text` 里发了出去，连 TTS 也照着念。
+- **新增 parts dump 识别与还原。** `_PART_DUMP_HEAD_RE` 只按开头特征（`[{"type": "think" | "reasoning" | "text"`）判定，不做全文匹配，不会误伤正常回复；`_parse_part_dump` 先走 `json.loads`，失败再用 `ast.literal_eval` 兜住单引号 repr，模型把结尾 `]` 截断时补一个括号重试；只接受 `type` 为 `think` / `reasoning` / `text` 的条目。
+- **think 归位，正文上屏。** `_part_dump_to_plain` 把 `text` 段拼成可见正文、丢弃 `think` 段；`_recover_part_dump_reply` 再把正文过一遍控制标签清洗写回 `completion_text` 与 `result_chain`，同时把 think 内容并进 `resp.reasoning_content`，从思考里取 tags 的绘图兜底逻辑照旧可用。正文为空时写空 `MessageChain()` 而不是空 `Plain`，不会额外发一条空消息。
+- **历史里已经落盘的脏回复一并回收。** 本轮识别出 dump 时置 `comfy_part_dump_recovered` 标记，回合结束的 `on_decorating_result`（priority=6）据此扫对话历史，把脏 assistant 消息替换成纯正文，避免模型下一轮照着学。
+- **非 dump 文本零副作用。** 普通回复、带 `<pic>` 的回复、空串、长度超过 131072 的异常长文本都不进入该分支；原有四处写回点（planning 前缀兜底 / no-entries / 单图 / 多图）统一改用 `_write_back_visible_text`，空正文与正常正文两条路径行为一致。
+- **可观测性**：识别到 dump 时输出一条 warning，只记录 think 字数与正文前 40 字，便于事后核对，不打印完整思考。
 
 ### v3.1.5
 

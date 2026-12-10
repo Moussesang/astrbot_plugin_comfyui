@@ -4,6 +4,7 @@ import time
 import re
 import traceback
 import json
+import ast
 import shutil
 import asyncio
 import threading
@@ -678,6 +679,181 @@ class ComfyUIPlugin(Star):
         cleaned = ComfyUIPlugin._strip_prompt_residue(cleaned)
         cleaned = re.sub(r"\n{3,}", "\n\n", cleaned)
         return cleaned.strip()
+
+    # ------------------------------------------------------------------
+    # 模型把 AstrBot 的 parts 结构整段吐进正文
+    # ------------------------------------------------------------------
+    # 2026-12-10 20:12 真实案例：模型没写正文，而是把自己内部结构化 content 的 repr
+    # 当成回复文本整段输出——
+    #   [{'type': 'think', 'think': '用户明确要色图…tags：锚点 + nude…'},
+    #    {'type': 'text', 'text': '\n\n给了。'}]
+    # 这种文本既没有 <think> 也没有 <pic>，上面的标签清洗对它完全无效，
+    # 于是整段思考内容（含 tags 和语气设计说明）原样发到了聊天里。
+    # 修复：还原成「正文 + think」，think 挪回 resp.reasoning_content（绘图兜底要用），
+    # 正文写回 completion_text / result_chain，后续发送、TTS、历史都只看到干净正文。
+    _PART_DUMP_HEAD_RE = re.compile(
+        r"^\s*\[\s*\{\s*['\"]type['\"]\s*:\s*['\"](?:think|reasoning|text)['\"]",
+    )
+
+    @classmethod
+    def _parse_part_dump(cls, text):
+        """把 parts dump 解析成 [(kind, payload), ...]；不是 dump 就返回 None。"""
+        if not isinstance(text, str):
+            return None
+        stripped = text.strip()
+        if not stripped or not cls._PART_DUMP_HEAD_RE.match(stripped):
+            return None
+
+        candidates = [stripped]
+        # 模型常常在末尾把 ] 截断，补一个再试
+        if not stripped.endswith("]"):
+            candidates.append(stripped + "]")
+
+        parsed = None
+        for candidate in candidates:
+            try:
+                parsed = json.loads(candidate)
+            except Exception:
+                try:
+                    parsed = ast.literal_eval(candidate)
+                except Exception:
+                    parsed = None
+            if isinstance(parsed, list):
+                break
+        if not isinstance(parsed, list):
+            return None
+
+        parts = []
+        for item in parsed:
+            if not isinstance(item, dict):
+                continue
+            part_type = str(item.get("type") or "").strip().lower()
+            if part_type in ("think", "reasoning"):
+                payload = item.get("think") or item.get("reasoning") or item.get("text") or ""
+                if isinstance(payload, str) and payload.strip():
+                    parts.append(("think", payload))
+            elif part_type == "text":
+                payload = item.get("text") or ""
+                if isinstance(payload, str) and payload.strip():
+                    parts.append(("text", payload))
+        return parts or None
+
+    @classmethod
+    def _part_dump_to_plain(cls, value):
+        """dump 字符串 / parts 列表 → 纯正文（think 丢弃）；不是 dump 就原样返回。"""
+        if isinstance(value, list):
+            texts = []
+            is_dump = False
+            for item in value:
+                if not isinstance(item, dict):
+                    continue
+                part_type = str(item.get("type") or "").strip().lower()
+                if part_type in ("think", "reasoning", "text"):
+                    is_dump = True
+                    if part_type == "text" and isinstance(item.get("text"), str):
+                        texts.append(item["text"])
+            return "".join(texts) if is_dump else value
+        parts = cls._parse_part_dump(value)
+        if not parts:
+            return value
+        return "".join(text for kind, text in parts if kind == "text")
+
+    @staticmethod
+    def _write_back_visible_text(resp, cleaned_text):
+        """把清洗后的正文写回 resp；正文为空时不留空 Plain（只发图片）。"""
+        if not resp:
+            return
+        text = cleaned_text or ""
+        try:
+            resp.completion_text = text
+            resp.result_chain = MessageChain().message(text) if text else MessageChain()
+        except Exception:
+            logger.warning("[ComfyUI] 写回清洗后正文失败", exc_info=True)
+
+    def _recover_part_dump_reply(self, event, resp):
+        """回复是整段 parts dump 时，还原成正文并把 think 移回 reasoning_content。"""
+        if not resp:
+            return resp
+        raw = getattr(resp, "completion_text", None)
+        if not isinstance(raw, str) or len(raw) > 131072:
+            return resp
+        parts = ComfyUIPlugin._parse_part_dump(raw)
+        if not parts:
+            return resp
+
+        visible = "".join(text for kind, text in parts if kind == "text")
+        think_text = "\n\n".join(text for kind, text in parts if kind == "think")
+        visible = self._strip_comfy_control_tags(visible, remove_think=True)
+
+        if think_text:
+            existing = getattr(resp, "reasoning_content", None)
+            existing = existing if isinstance(existing, str) else ""
+            if existing.strip():
+                merged = existing.rstrip() + "\n\n" + think_text
+            else:
+                merged = think_text
+            try:
+                resp.reasoning_content = merged.strip()
+            except Exception:
+                logger.debug("[ComfyUI] 写回 reasoning_content 失败", exc_info=True)
+
+        ComfyUIPlugin._write_back_visible_text(resp, visible)
+        try:
+            event.set_extra("comfy_part_dump_recovered", True)
+        except Exception:
+            pass
+        logger.warning(
+            "[ComfyUI] 馃Ч 回复是 parts 结构 dump，已还原：think %s 字移回 reasoning，正文 %s 字「%s」",
+            len(think_text),
+            len(visible),
+            re.sub(r"\s+", " ", visible)[:40],
+        )
+        return resp
+
+    @filter.on_decorating_result(priority=6)
+    async def _cleanup_part_dump_history(self, event: AstrMessageEvent):
+        """本轮回复是 parts dump 时，把已写进对话历史的那条脏回复也还原成正文。
+
+        否则下一轮模型会把它当成自己说过的话继续模仿，越说越偏。
+        """
+        if not event.get_extra("comfy_part_dump_recovered"):
+            return
+        try:
+            conv_mgr = self.context.conversation_manager
+            unified_msg_origin = event.unified_msg_origin
+            conv_id = await conv_mgr.get_curr_conversation_id(unified_msg_origin)
+            if not conv_id:
+                return
+            conversation = await conv_mgr.get_conversation(unified_msg_origin, conv_id)
+            if not conversation or not conversation.history:
+                return
+            try:
+                history = json.loads(conversation.history)
+            except json.JSONDecodeError:
+                return
+            if not isinstance(history, list):
+                return
+
+            restored = 0
+            for entry in history:
+                if not isinstance(entry, dict) or entry.get("role") != "assistant":
+                    continue
+                content = entry.get("content")
+                plain = self._part_dump_to_plain(content)
+                if plain is content or plain == content:
+                    continue
+                entry["content"] = plain
+                restored += 1
+
+            if restored:
+                await conv_mgr.update_conversation(
+                    unified_msg_origin=unified_msg_origin,
+                    conversation_id=conv_id,
+                    history=history,
+                )
+                logger.warning("[ComfyUI] 已从对话历史还原 %s 条 parts dump 回复", restored)
+        except Exception as e:
+            logger.warning(f"[ComfyUI] 历史 parts dump 还原失败: {e}")
 
     # ------------------------------------------------------------------
     # <pic> 剥离后的英文指令碎片
@@ -4364,7 +4540,13 @@ class ComfyUIPlugin(Star):
         if not resp or not resp.completion_text:
             return
     
-        full_text = resp.completion_text
+        # 模型偶尔不写正文，直接把内部 parts 结构按 repr 整段吐出来；
+        # 这种文本没有 <think>/<pic> 可剥，必须先还原成「正文 + think」。
+        resp = self._recover_part_dump_reply(event, resp)
+        if not resp:
+            return
+
+        full_text = resp.completion_text or ""
         cleaned_text = self._strip_comfy_control_tags(full_text, remove_think=True)
         # 模型偶尔把导演笔记直接写进正文（无标签可剥），这里再做一层兜底
         planning_free = self._strip_planning_prefix(cleaned_text)
@@ -4374,8 +4556,7 @@ class ComfyUIPlugin(Star):
                 cleaned_text[:60].replace("\n", " "),
             )
             cleaned_text = planning_free
-            resp.completion_text = cleaned_text
-            resp.result_chain = MessageChain().message(cleaned_text)
+            self._write_back_visible_text(resp, cleaned_text)
         cleaned_entries = self._extract_usable_prompt_entries(full_text)
         supplemented_entries = await self._generate_force_draw_prompt_entries(
             event,
@@ -4444,8 +4625,7 @@ class ComfyUIPlugin(Star):
         if not cleaned_entries:
             # 免底也没拿到提示词 → 维持原行为：只发文本回复，不出图。
             if cleaned_text != full_text:
-                resp.completion_text = cleaned_text
-                resp.result_chain = MessageChain().message(cleaned_text)
+                self._write_back_visible_text(resp, cleaned_text)
             return
 
         # 清理文本供其他插件使用（移除 <pic>、<think>、<ctx> 标签）
@@ -4465,8 +4645,7 @@ class ComfyUIPlugin(Star):
             event._comfy_extracted_loras = cleaned_entries[0].get("lora_selections", [])
             logger.info(f"[ComfyUI] 📝 检测到单图模式: {cleaned_prompts[0][:50]}...")
             # 始终清理可见回复，标签不应出现在聊天里；历史清理由配置单独控制
-            resp.completion_text = cleaned_text
-            resp.result_chain = MessageChain().message(cleaned_text)
+            self._write_back_visible_text(resp, cleaned_text)
             if self.discard_prompt_from_history:
                 logger.info("[ComfyUI] 🗑️ 已从历史记录中移除绘图提示词")
             return
@@ -4520,8 +4699,7 @@ class ComfyUIPlugin(Star):
                 event._comfy_segments = segments
                 logger.info(f"[ComfyUI] 📝 检测到多图模式，共 {len(cleaned_prompts)} 张图片")
                 # 始终清理可见回复，标签不应出现在聊天里；历史清理由配置单独控制
-                resp.completion_text = cleaned_text
-                resp.result_chain = MessageChain().message(cleaned_text)
+                self._write_back_visible_text(resp, cleaned_text)
                 if self.discard_prompt_from_history:
                     logger.info("[ComfyUI] 🗑️ 已从历史记录中移除绘图提示词（多图模式）")
 
