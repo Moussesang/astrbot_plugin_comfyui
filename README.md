@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 图片反推 tag · 让 LLM 当你的分镜导演**
 
-`v3.1.6` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v3.1.7` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -490,6 +490,15 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 ---
 
 ## 十、更新日志
+
+### v3.1.7
+
+- **修复「dump 前缀 + 正文」形态的 think 泄露。** v3.1.6 只覆盖了「整段就是一个 parts 列表」的情况；实际还会出现模型把 `[{'type': 'think', 'think': '…'}]` 放在行首、真实正文接在下一行，形如 `[{'type': 'think', …}]\n侧面。灯别调亮`。整串交给 `ast.literal_eval` 或补一个 `]` 都必然 `SyntaxError`，解析返回空，脏串照样发了出去，连 TTS 也照念。
+- **新增前缀结构扫描。** `_scan_leading_structure` 引号与转义感知地定位行首 list 结构的结束下标，`_split_part_dump` 据此拆出 `(parts, rest)`：先解析前缀 dump、剩余部分作为正文 `rest`；再退回「整段 dump（模型常把末尾 `]` 吃掉）」；再按 `'text': '…'` 字段片段抢救被截断的字面量。
+- **解析不出来也不外泄。** 所有候选都失败时，整段按 think 丢弃、只写空 `MessageChain()`，宁可这一轮不发文字，也不把未解析的原文送上屏；think 一律不进可见正文。
+- **历史里嵌套的脏回复一并回收。** `_part_dump_to_plain` 现在对 parts 列表里的每个 `text` 段负载递归还原，「历史消息是 parts 列表、列表里的 text 又是一段 dump」这种双层结构也能清洗成纯正文。
+- **正文拼接规则。** 前缀 dump 自带 `text` 段时按「text 段 + 换行 + rest」拼成正文，只有其中之一时直接用那一段，不会凭空多出空行。
+- **可观测性**：还原时输出一条 warning，只记录 think 字数与正文前 40 字；日志里的乱码标记修正为 🧩。
 
 ### v3.1.6
 

@@ -695,34 +695,51 @@ class ComfyUIPlugin(Star):
         r"^\s*\[\s*\{\s*['\"]type['\"]\s*:\s*['\"](?:think|reasoning|text)['\"]",
     )
 
-    @classmethod
-    def _parse_part_dump(cls, text):
-        """把 parts dump 解析成 [(kind, payload), ...]；不是 dump 就返回 None。"""
-        if not isinstance(text, str):
-            return None
-        stripped = text.strip()
-        if not stripped or not cls._PART_DUMP_HEAD_RE.match(stripped):
-            return None
+    @staticmethod
+    def _scan_leading_structure(text):
+        """返回文本开头那段 [..] / {..} 结构的结束下标（认引号与转义）；找不到返回 None。"""
+        depth = 0
+        quote = ""
+        escaped = False
+        started = False
+        for index, char in enumerate(text):
+            if quote:
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    quote = ""
+                continue
+            if char in ("'", '"'):
+                quote = char
+                continue
+            if char in "[{":
+                depth += 1
+                started = True
+            elif char in "]}":
+                depth -= 1
+                if started and depth <= 0:
+                    return index + 1
+        return None
 
-        candidates = [stripped]
-        # 模型常常在末尾把 ] 截断，补一个再试
-        if not stripped.endswith("]"):
-            candidates.append(stripped + "]")
-
-        parsed = None
-        for candidate in candidates:
+    @staticmethod
+    def _loads_part_list(chunk):
+        """把一个字面量串解析成 list；json 与 literal_eval 都失败时返回 None。"""
+        for loader in (json.loads, ast.literal_eval):
             try:
-                parsed = json.loads(candidate)
+                parsed = loader(chunk)
             except Exception:
-                try:
-                    parsed = ast.literal_eval(candidate)
-                except Exception:
-                    parsed = None
+                continue
             if isinstance(parsed, list):
-                break
-        if not isinstance(parsed, list):
-            return None
+                return parsed
+        return None
 
+    @classmethod
+    def _parts_from_list(cls, parsed):
+        """list → [(kind, payload), ...]；只认 think/reasoning/text 三种 part。"""
+        if not isinstance(parsed, list):
+            return []
         parts = []
         for item in parsed:
             if not isinstance(item, dict):
@@ -736,7 +753,72 @@ class ComfyUIPlugin(Star):
                 payload = item.get("text") or ""
                 if isinstance(payload, str) and payload.strip():
                     parts.append(("text", payload))
-        return parts or None
+        return parts
+
+    @classmethod
+    def _salvage_text_parts(cls, text):
+        """字面量被截断到无法解析时，按 'text': '…' 片段抢救正文（think 一律丢弃）。"""
+        texts = []
+        pattern = re.compile(r"(['\"])text\1\s*:\s*", re.S)
+        for match in pattern.finditer(text):
+            start = match.end()
+            if start >= len(text) or text[start] not in ("'", '"'):
+                continue
+            quote = text[start]
+            index = start + 1
+            escaped = False
+            while index < len(text):
+                char = text[index]
+                if escaped:
+                    escaped = False
+                elif char == "\\":
+                    escaped = True
+                elif char == quote:
+                    break
+                index += 1
+            literal = text[start:index + 1]
+            try:
+                value = ast.literal_eval(literal)
+            except Exception:
+                value = text[start + 1:index]
+            if isinstance(value, str) and value.strip():
+                texts.append(value)
+        return "".join(texts)
+
+    @classmethod
+    def _split_part_dump(cls, text):
+        """dump 文本 → (parts, rest)；rest 是 dump 后面直接跟着的真实正文。不是 dump 返回 None。"""
+        if not isinstance(text, str):
+            return None
+        stripped = text.strip()
+        if not stripped or not cls._PART_DUMP_HEAD_RE.match(stripped):
+            return None
+
+        candidates = []
+        # 情况一：dump 是个完整结构前缀，后面直接接正文
+        end = cls._scan_leading_structure(stripped)
+        if end:
+            candidates.append((stripped[:end], stripped[end:].strip()))
+        # 情况二：整段就是 dump（模型常把末尾的 ] 吃掉）
+        candidates.append((stripped if stripped.endswith("]") else stripped + "]", ""))
+
+        for chunk, rest in candidates:
+            parts = cls._parts_from_list(cls._loads_part_list(chunk))
+            if parts:
+                return parts, rest
+
+        # 情况三：截断成非法字面量，只能按 text 片段抢救
+        salvaged = cls._salvage_text_parts(stripped)
+        if salvaged:
+            return [("text", salvaged)], ""
+        # 什么都解析不出来：整段当 think 丢掉，宁可空回复也不外泄
+        return [("think", stripped)], ""
+
+    @classmethod
+    def _parse_part_dump(cls, text):
+        """把 parts dump 解析成 [(kind, payload), ...]；不是 dump 就返回 None。"""
+        split = cls._split_part_dump(text)
+        return split[0] if split else None
 
     @classmethod
     def _part_dump_to_plain(cls, value):
@@ -748,15 +830,22 @@ class ComfyUIPlugin(Star):
                 if not isinstance(item, dict):
                     continue
                 part_type = str(item.get("type") or "").strip().lower()
-                if part_type in ("think", "reasoning", "text"):
-                    is_dump = True
-                    if part_type == "text" and isinstance(item.get("text"), str):
-                        texts.append(item["text"])
+                if part_type not in ("think", "reasoning", "text"):
+                    continue
+                is_dump = True
+                if part_type == "text":
+                    payload = item.get("text")
+                    if isinstance(payload, str) and payload.strip():
+                        texts.append(cls._part_dump_to_plain(payload))
             return "".join(texts) if is_dump else value
-        parts = cls._parse_part_dump(value)
-        if not parts:
+        split = cls._split_part_dump(value)
+        if not split:
             return value
-        return "".join(text for kind, text in parts if kind == "text")
+        parts, rest = split
+        body = "".join(text for kind, text in parts if kind == "text")
+        if body and rest:
+            return body + "\n" + rest
+        return body or rest
 
     @staticmethod
     def _write_back_visible_text(resp, cleaned_text):
@@ -777,12 +866,15 @@ class ComfyUIPlugin(Star):
         raw = getattr(resp, "completion_text", None)
         if not isinstance(raw, str) or len(raw) > 131072:
             return resp
-        parts = ComfyUIPlugin._parse_part_dump(raw)
-        if not parts:
+        split = ComfyUIPlugin._split_part_dump(raw)
+        if not split:
             return resp
+        parts, rest = split
 
         visible = "".join(text for kind, text in parts if kind == "text")
         think_text = "\n\n".join(text for kind, text in parts if kind == "think")
+        if rest:
+            visible = visible + "\n" + rest if visible else rest
         visible = self._strip_comfy_control_tags(visible, remove_think=True)
 
         if think_text:
@@ -803,7 +895,7 @@ class ComfyUIPlugin(Star):
         except Exception:
             pass
         logger.warning(
-            "[ComfyUI] 馃Ч 回复是 parts 结构 dump，已还原：think %s 字移回 reasoning，正文 %s 字「%s」",
+            "[ComfyUI] 🧩 回复是 parts 结构 dump，已还原：think %s 字移回 reasoning，正文 %s 字「%s」",
             len(think_text),
             len(visible),
             re.sub(r"\s+", " ", visible)[:40],
