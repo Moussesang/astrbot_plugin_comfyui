@@ -237,6 +237,18 @@ class ComfyUIPlugin(Star):
             logger.error(f"[ComfyUI] ❌ ComfyUI API 初始化失败: {e}")
             logger.error(traceback.format_exc())
 
+        # ====== 5. ComfyUI 本机进程管理（QQ 指令启停） ======
+        self.comfy_process = None
+        try:
+            try:
+                from .comfyui_process import ComfyUIProcessManager
+            except ImportError:
+                from comfyui_process import ComfyUIProcessManager
+            self.comfy_process = ComfyUIProcessManager(self.config, log_dir=self.data_dir / "logs")
+            logger.info("[ComfyUI] ⚙️ 进程管理器已就绪（/comfy_start /comfy_stop /comfy_status）")
+        except Exception as e:
+            logger.error(f"[ComfyUI] ❌ 进程管理器初始化失败: {e}")
+
     # ====== 获取持久化目录 ======
     def _get_persistent_dir(self) -> Path:
         """获取插件的持久化数据目录"""
@@ -3151,6 +3163,9 @@ class ComfyUIPlugin(Star):
                 "  /comfy_lock on|off     切换全局锁定",
                 "  /comfy_wl              群白名单管理",
                 "  /违禁级别              设置群敏感度",
+                "  /comfy_start           启动本机 ComfyUI（需配置 comfyui_process）",
+                "  /comfy_stop            关闭本机 ComfyUI",
+                "  /comfy_status          查看 ComfyUI 运行状态",
                 ""
             ])
         
@@ -3496,6 +3511,85 @@ class ComfyUIPlugin(Star):
             return
 
         yield event.plain_result("❌ 参数无效，用法：/comfy_lock on|off|status")
+
+    def _get_comfy_process_manager(self):
+        """懒加载 ComfyUI 进程管理器（老实例或加载失败时兜底重试）。"""
+        mgr = getattr(self, "comfy_process", None)
+        if mgr is not None:
+            return mgr
+        try:
+            try:
+                from .comfyui_process import ComfyUIProcessManager
+            except ImportError:
+                from comfyui_process import ComfyUIProcessManager
+            log_dir = Path(getattr(self, "data_dir", PLUGIN_DIR)) / "logs"
+            mgr = ComfyUIProcessManager(self.config, log_dir=log_dir)
+            self.comfy_process = mgr
+            return mgr
+        except Exception as e:
+            logger.error(f"[ComfyUI] ❌ 进程管理器加载失败: {e}")
+            return None
+
+    @filter.command("comfy_start", alias={"comfy启动", "启动comfyui"})
+    async def cmd_comfy_start(self, event: AstrMessageEvent):
+        """管理员通过 QQ 指令启动本机 ComfyUI"""
+        user_id = str(event.get_sender_id())
+        if user_id not in self.admin_user_ids:
+            yield event.plain_result("🚫 权限不足，仅管理员可启动 ComfyUI")
+            return
+        mgr = self._get_comfy_process_manager()
+        if mgr is None:
+            yield event.plain_result("❌ 进程管理模块不可用，请查看插件日志")
+            return
+        logger.info(f"[ComfyUI] 管理员 {user_id} 请求通过 QQ 指令启动 ComfyUI")
+        try:
+            msg = await mgr.start()
+        except Exception as e:
+            logger.error(f"[ComfyUI] ❌ 启动 ComfyUI 失败: {e}")
+            yield event.plain_result(f"❌ 启动 ComfyUI 失败：{e}")
+            return
+        logger.info(f"[ComfyUI] ✅ 管理员 {user_id} 启动 ComfyUI：{msg}")
+        yield event.plain_result(msg)
+
+    @filter.command("comfy_stop", alias={"comfy关闭", "关闭comfyui", "停止comfyui"})
+    async def cmd_comfy_stop(self, event: AstrMessageEvent):
+        """管理员通过 QQ 指令关闭本机 ComfyUI"""
+        user_id = str(event.get_sender_id())
+        if user_id not in self.admin_user_ids:
+            yield event.plain_result("🚫 权限不足，仅管理员可关闭 ComfyUI")
+            return
+        mgr = self._get_comfy_process_manager()
+        if mgr is None:
+            yield event.plain_result("❌ 进程管理模块不可用，请查看插件日志")
+            return
+        logger.info(f"[ComfyUI] 管理员 {user_id} 请求通过 QQ 指令关闭 ComfyUI")
+        try:
+            msg = await mgr.stop()
+        except Exception as e:
+            logger.error(f"[ComfyUI] ❌ 关闭 ComfyUI 失败: {e}")
+            yield event.plain_result(f"❌ 关闭 ComfyUI 失败：{e}")
+            return
+        logger.info(f"[ComfyUI] ✅ 管理员 {user_id} 关闭 ComfyUI：{msg}")
+        yield event.plain_result(msg)
+
+    @filter.command("comfy_status", alias={"comfy状态", "ComfyUI状态"})
+    async def cmd_comfy_status(self, event: AstrMessageEvent):
+        """管理员通过 QQ 指令查看本机 ComfyUI 运行状态"""
+        user_id = str(event.get_sender_id())
+        if user_id not in self.admin_user_ids:
+            yield event.plain_result("🚫 权限不足，仅管理员可查看 ComfyUI 状态")
+            return
+        mgr = self._get_comfy_process_manager()
+        if mgr is None:
+            yield event.plain_result("❌ 进程管理模块不可用，请查看插件日志")
+            return
+        try:
+            text = await mgr.status_text()
+        except Exception as e:
+            logger.error(f"[ComfyUI] ❌ 查询 ComfyUI 状态失败: {e}")
+            yield event.plain_result(f"❌ 查询 ComfyUI 状态失败：{e}")
+            return
+        yield event.plain_result(text)
 
     @filter.command("comfy_wl", alias={"白名单", "comfy_whitelist"})
     async def cmd_comfy_wl(self, event: AstrMessageEvent):

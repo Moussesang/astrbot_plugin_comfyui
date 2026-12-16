@@ -326,5 +326,49 @@
         }
       }
     }
+  },
+  "comfyui_process": {
+    "description": "本机 ComfyUI 启停（QQ 管理员指令 /comfy_start /comfy_stop /comfy_status）",
+    "type": "object",
+    "items": {
+      "enabled": {
+        "description": "启用 QQ 指令启停 ComfyUI",
+        "type": "bool",
+        "default": true
+      },
+      "comfyui_dir": {
+        "description": "ComfyUI 存放路径",
+        "type": "string",
+        "hint": "填写 ComfyUI 便携版根目录（里面包含 ComfyUI 文件夹与 python_embeded 文件夹，例如 E:\\AI），也可直接填写 ComfyUI 目录（例如 E:\\AI\\ComfyUI）或 .bat 启动脚本路径；留空时仅使用下面的启动脚本",
+        "default": ""
+      },
+      "launch_script": {
+        "description": "启动脚本路径（可选）",
+        "type": "string",
+        "hint": "例如 E:\\AI\\AutoLaunch_ComfyUI.bat；优先使用该脚本启动，留空则在 comfyui_dir 根目录自动寻找 AutoLaunch_ComfyUI.bat 或 ComfyUI 相关 bat，找不到时用 python_embeded\\python.exe main.py 直接启动",
+        "default": ""
+      },
+      "launch_args": {
+        "description": "直接启动时传给 main.py 的参数",
+        "type": "string",
+        "hint": "仅在未使用启动脚本时生效；{port} 会被替换为下面的端口。使用启动脚本时，脚本内部的 --port 需与下面的端口保持一致",
+        "default": "--reserve-vram 2.0 --enable-dynamic-vram --auto-launch --port {port}"
+      },
+      "port": {
+        "description": "ComfyUI 端口（需与 server_address 的端口一致）",
+        "type": "int",
+        "default": 8188
+      },
+      "startup_timeout": {
+        "description": "启动等待超时（秒）",
+        "type": "int",
+        "default": 120
+      },
+      "stop_timeout": {
+        "description": "停止等待超时（秒）",
+        "type": "int",
+        "default": 20
+      }
+    }
   }
 }
