@@ -516,11 +516,11 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 
 ## 十、更新日志
 
-更新日志只在 **[GitHub Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases)** 维护：每个 Release 的 tag（`vX.Y.Z`）与 `metadata.yaml` 里的 `version` 一一对应，Release 正文就是该版本的更新说明，插件市场详情页的「更新日志」页签直接读它。
+更新日志在 **[GitHub Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases)** 发布，并在 [CHANGELOG.md](CHANGELOG.md) 同步记录：每个 Release 的 tag（`vX.Y.Z`）与 `metadata.yaml` 里的 `version` 一一对应，Release 正文就是该版本的更新说明，插件市场详情页的「更新日志」页签直接读它。
 
 - 最新版本：[v3.2.0](https://github.com/Moussesang/astrbot_plugin_comfyui/releases/tag/v3.2.0)
 - 全部版本：[Releases 列表](https://github.com/Moussesang/astrbot_plugin_comfyui/releases)
-- 旧版 README 里的完整日志（v2.0 → v3.1.7，含未发 Release 的版本）：[CHANGELOG.md](CHANGELOG.md)
+- 完整日志（v2.0 → v3.2.0，含旧版 README 与未发 Release 的版本）：[CHANGELOG.md](CHANGELOG.md)
 
 升级方式：覆盖 `main.py` / `metadata.yaml` / `README.md` 后在 AstrBot WebUI 重载插件；后台配置与 `plugin_data` 不受影响。
 

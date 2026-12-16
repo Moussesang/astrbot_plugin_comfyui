@@ -1,10 +1,19 @@
-# 历史更新日志归档（v2.0 → v3.1.7）
+# 更新日志（v2.0 → v3.2.0）
 
-> 本文件是旧版 README 中「更新日志」章节的原样归档，**自归档起不再更新**。
-> 新版本请到 [GitHub Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases) 查看，那里每个 tag 对应一个版本的更新说明。
-> 保留此文件只是为了让未单独发 Release 的早期版本（v2.9.6、v2.9.3 … v2.0）和更详细的修复背景仍可追溯。
+> 本文件保留了旧版 README 中「更新日志」章节的原文（v2.0 → v3.1.7），并自 v3.2.0 起同步记录新版本说明。
+> 每个版本同时在 [GitHub Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases) 发布，那里每个 tag 对应一个版本的更新说明。
+> 旧条目保留了未单独发 Release 的早期版本（v2.9.6、v2.9.3 … v2.0）和更详细的修复背景。
 
 ---
+
+## v3.2.0
+
+- **新增管理员 QQ 指令 `/comfy_start`（别名 `/comfy启动`、`/启动comfyui`）**：启动本机 ComfyUI 并等待配置端口开放，已在运行时直接提示无需重复启动。
+- **新增 `/comfy_stop`（别名 `/comfy关闭`、`/关闭comfyui`、`/停止comfyui`）**：结束插件启动的进程树及监听配置端口的进程，并等待端口释放。
+- **新增 `/comfy_status`（别名 `/comfy状态`）**：查看运行状态、PID、启动方式与最近日志。
+- **新增 `comfyui_process` 配置段**：`enabled`、`comfyui_dir`、`launch_script`、`launch_args`、`port`、`startup_timeout`、`stop_timeout`。`comfyui_dir` 可填便携版根目录、`ComfyUI` 目录或批处理路径；优先使用 `launch_script`，否则自动查找 `AutoLaunch_ComfyUI.bat`（或其它含 comfy 的批处理），再回退到 `python_embeded\python.exe main.py`。
+- **安全与限制**：仅允许本机地址启停，非管理员会被拒绝；启动、停止或状态查询失败时返回中文错误信息，启动失败回复附带日志末尾；启动日志写入插件数据目录 `logs/comfyui_<时间>.log`。
+- **其他**：新增 `tests/test_comfyui_process.py`（35 项单元测试）；README 更新日志说明同步调整。
 
 ## v3.1.7
 
