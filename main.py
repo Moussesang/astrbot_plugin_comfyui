@@ -75,7 +75,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "4.0.0",
+    "4.0.1",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):

@@ -169,7 +169,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -app
   #i2iWorkflow, #i2iModel { min-width: 0; max-width: none; width: 100%; }
 }
 
-/* ================= v4.0.0 新增界面 ================= */
+/* ================= v4.0.1 新增界面 ================= */
 [hidden] { display: none !important; }
 .card-head-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
 .card-head-actions .btn { white-space: nowrap; }

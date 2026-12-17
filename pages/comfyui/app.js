@@ -39,7 +39,7 @@
     revInfo: null,
     revBusy: false,
     revSource: null,
-    // v4.0.0 扩展状态
+    // v4.0.1 扩展状态
     workflowsData: null,
     generationDefaults: null,
     genDefaultsWorkflow: "",
@@ -254,7 +254,7 @@
     });
   }
 
-  /* ---------- 队列 / 系统监控（v4.0.0） ---------- */
+  /* ---------- 队列 / 系统监控（v4.0.1） ---------- */
   var QUEUE_STATUS_TEXT = { queued: "排队中", generating: "生成中", running: "生成中", canceling: "正在取消", completed: "已完成", failed: "失败", canceled: "已取消" };
   function isActiveQueueStatus(status) {
     return status === "queued" || status === "generating" || status === "running" || status === "canceling";
@@ -623,7 +623,7 @@
     });
   }
 
-  /* ---------- 工作流管理弹窗（v4.0.0） ---------- */
+  /* ---------- 工作流管理弹窗（v4.0.1） ---------- */
   function wfIssueText(item) {
     if (item === null || item === undefined) return "";
     if (typeof item === "string" || typeof item === "number") return String(item);
@@ -1320,7 +1320,7 @@
     return selected;
   }
 
-  /* ---------- 参数覆盖（v4.0.0） ---------- */
+  /* ---------- 参数覆盖（v4.0.1） ---------- */
   var PARAM_IDS = {
     gen: { seed: "genSeed", seedRandom: "genSeedRandom", steps: "genSteps", cfg: "genCfg", sampler: "genSampler", scheduler: "genScheduler", reset: "genParamReset", meta: "genParamMeta" },
     i2i: { seed: "i2iSeed", seedRandom: "i2iSeedRandom", steps: "i2iSteps", cfg: "i2iCfg", sampler: "i2iSampler", scheduler: "i2iScheduler", reset: "i2iParamReset", meta: "i2iParamMeta" }
@@ -1551,7 +1551,7 @@
     if (applyParamDefaults(prefix, data)) toast("已恢复工作流默认参数");
   }
 
-  /* ---------- 预检（v4.0.0） ---------- */
+  /* ---------- 预检（v4.0.1） ---------- */
   function formatPreflightItem(item) {
     if (item === null || item === undefined) return "";
     if (typeof item === "string") return item;
@@ -1912,7 +1912,7 @@
     });
   }
 
-  /* ---------- 历史（v4.0.0 筛选 / 收藏 / 批量 / 导出） ---------- */
+  /* ---------- 历史（v4.0.1 筛选 / 收藏 / 批量 / 导出） ---------- */
   function valueOfField(el, fallback) {
     if (!el) return fallback;
     return el.value === undefined || el.value === null ? fallback : String(el.value);
@@ -2557,7 +2557,7 @@
     return request;
   }
 
-  /* ---------- 详情抽屉（v4.0.0 参数 / 收藏 / 元数据 / 重跑） ---------- */
+  /* ---------- 详情抽屉（v4.0.1 参数 / 收藏 / 元数据 / 重跑） ---------- */
   function formatParamsText(params) {
     if (!params || typeof params !== "object") return "—";
     var parts = [];

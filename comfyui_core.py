@@ -1,4 +1,4 @@
-"""Shared, standard-library-only core helpers for astrbot_plugin_comfyui v4.0.0.
+"""Shared, standard-library-only core helpers for astrbot_plugin_comfyui v4.0.1.
 
 This module deliberately has no dependency on AstrBot, aiohttp, or any ComfyUI
 runtime. It is imported by the plugin's main process and can be tested fully

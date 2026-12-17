@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ComfyUI API-format workflow dependency analysis (v4.0.0).
+"""ComfyUI API-format workflow dependency analysis (v4.0.1).
 
 Pure standard library. The analyzer follows the real link graph
 (links are `[node_id, output_index]`) instead of guessing roles from
