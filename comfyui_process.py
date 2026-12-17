@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 r"""ComfyUI 本机进程管理：供 QQ 指令 /comfy_start /comfy_stop /comfy_status 与 WebUI 使用。
 
-只依赖 Python 标准库，可脱离 AstrBot 单独导入测试。所有路径来自插件配置 comfyui_process 段：
+日志统一通过 AstrBot 的 logger 接口输出，其余依赖 Python 标准库。所有路径来自插件配置 comfyui_process 段：
 - comfyui_dir: ComfyUI 便携版根目录（含 ComfyUI\ 与 python_embeded\），也可填写 ComfyUI 目录或 .bat 文件
 - launch_script: 可选，显式指定启动脚本（如 E:\AI\AutoLaunch_ComfyUI.bat）
 - launch_args: 直接以 python main.py 启动时附加的参数模板（{port} 会被端口替换）
@@ -22,7 +22,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import logging
 import os
 import re
 import shlex
@@ -38,6 +37,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from astrbot.api import logger
+
+
 DEFAULT_PORT = 8188
 DEFAULT_LAUNCH_ARGS = "--reserve-vram 2.0 --enable-dynamic-vram --auto-launch --port {port}"
 # 只把回环/通配地址视作本机；其它地址仅允许查看状态
@@ -45,7 +47,6 @@ _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}
 _STATE_FILENAME = "comfyui_process_state.json"
 # 启动日志默认仅保留 30 天；每次启动时自动清理 log_dir 下过期的 comfyui_*.log
 DEFAULT_LOG_RETENTION_DAYS = 30
-_LOG = logging.getLogger(__name__)
 
 
 class ComfyUIProcessError(RuntimeError):
@@ -522,7 +523,7 @@ class ComfyUIProcessManager:
             try:
                 data = json.loads(raw)
             except (ValueError, TypeError):
-                _LOG.warning("[ComfyUI] 进程状态文件损坏，已忽略: %s", self.state_path)
+                logger.warning("[ComfyUI] 进程状态文件损坏，已忽略: %s", self.state_path)
                 return None
             if isinstance(data, dict) and data.get("pid"):
                 return data
@@ -536,7 +537,7 @@ class ComfyUIProcessManager:
             except FileNotFoundError:
                 pass
             except OSError as exc:
-                _LOG.warning("[ComfyUI] 无法删除进程状态文件 %s: %s", self.state_path, exc)
+                logger.warning("[ComfyUI] 无法删除进程状态文件 %s: %s", self.state_path, exc)
 
     def _current_state(self) -> Optional[Dict[str, Any]]:
         """优先读取持久状态；文件缺失/损坏但本实例仍持有存活子进程句柄时回退到内存记录。"""
@@ -638,14 +639,14 @@ class ComfyUIProcessManager:
                     cand.unlink()
                     removed.append(name)
                 except OSError as exc:
-                    _LOG.warning("[ComfyUI] 清理过期启动日志失败 %s: %s", cand, exc)
+                    logger.warning("[ComfyUI] 清理过期启动日志失败 %s: %s", cand, exc)
             if removed:
-                _LOG.info(
+                logger.info(
                     "[ComfyUI] 已清理 %d 个超过 %d 天的启动日志：%s",
                     len(removed), self._log_retention_days(), "、".join(removed),
                 )
         except Exception as exc:
-            _LOG.warning("[ComfyUI] 清理过期启动日志异常: %s", exc)
+            logger.warning("[ComfyUI] 清理过期启动日志异常: %s", exc)
         return removed
 
     # ---------- 进程启动 ----------
@@ -756,7 +757,7 @@ class ComfyUIProcessManager:
                 if status == "gone":
                     self._clear_state()
                 elif status == "mismatch":
-                    _LOG.warning("[ComfyUI] 状态文件中的 PID %s 指纹不匹配（PID 复用或非本管理器启动），清理状态且不终止该进程", pid)
+                    logger.warning("[ComfyUI] 状态文件中的 PID %s 指纹不匹配（PID 复用或非本管理器启动），清理状态且不终止该进程", pid)
                     self._clear_state()
                 elif status == "unverified":
                     raise ComfyUIProcessError(

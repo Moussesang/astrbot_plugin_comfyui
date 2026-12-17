@@ -45,6 +45,7 @@
 
 - **停止只杀自有进程。** 进程管理器通过 PID / 创建时间 / 命令行指纹核验，仅结束由插件启动的进程树；端口被外部进程占用时抛出可读错误，不按端口误杀。进程状态持久化到 `logs/comfyui_process_state.json`。
 - **启动日志自动清理。** 新增 `comfyui_process.log_retention_days`（默认 30 天、至少 1），每次启动清理 `logs/comfyui_*.log` 中修改时间超过保留期的文件；保留当前启动日志、不删除非日志文件，清理失败仅警告不阻断启动。仅在启动时清理，无常驻定时任务。
+- **AstrBot 日志接口规范。** `comfyui_process.py` 移除 Python 内置 `logging` 及 `logging.getLogger(__name__)`，统一改用 `from astrbot.api import logger` 记录进程状态、启动日志清理等告警与信息，日志统一由 AstrBot 管理。
 
 ## v3.2.0
 
