@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 图片反推 tag · 让 LLM 当你的分镜导演**
 
-`v3.2.0` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v4.0.0` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -35,13 +35,13 @@
 
 ## 一、设计取舍
 
-**插件不提供“图片尺寸 / 步数 / LoRA”这类前端参数面板，这不是偷懒。**
+**v4.0.0 把 WebUI 从只读画廊升级为受控的生成工作台，但参数覆写仍只作用于能确认的图节点。**
 
-ComfyUI 的工作流是图灵完备的，任何试图把参数抽象成开关的做法，最终都会在某个用户的自定义节点前失效——一个 `PrimitiveNode` 链就能绕开所有假设。所以本插件的立场是：**参数留给你在工作流里调，插件只负责把“提示词”和“种子”注入进去。**
+文生图 / 图生图面板可调整基础采样器的 seed、steps、CFG、sampler、scheduler，以及基础潜空间的宽高，并从当前工作流列出 LoRA 与模型候选。多阶段工作流中的高清修复等后续采样阶段保持原有参数，不会被改成同一组值；原生图生图的 `KSamplerAdvanced` 通过 `add_noise` / `start_at_step` 表达重绘，而不是写入并不存在的 `denoise` 输入。识别不到可安全覆写的节点时，面板会隐藏该能力或由后端拒绝，避免写坏工作流。除标准 `KSampler` / `KSamplerAdvanced` 外，类名包含 `KSampler` 且带 `latent_image` 输入的自定义包装节点（如 `XB_KSampler`）会按连接结构识别为采样器，参与提示词、参数、尺寸与图生图处理；无法确认结构的其他自定义节点仍保持原样。
 
-同样的取舍也体现在提示词提取上：插件用**正则**从 LLM 回复里抓 `<pic prompt="...">`，而不是依赖模型的函数调用能力。这样任何模型、任何兼容层都能用，代价是你改了 System Prompt 之后必须保证这个标签还存在。
+每次生成前运行预检：ComfyUI 离线、缺节点、缺模型、尺寸或参数不可覆写时，面板直接展示原因，不把注定失败的任务排入队列。
 
-> 如果你更希望走原生函数调用，可以关闭模型的工具调用权限并在提示词里保留 `<pic>` 标签——两条路都通。
+提示词提取仍用正则抓 `<pic prompt="...">`，不依赖模型函数调用，任何兼容模型都能用；代价是修改 System Prompt 时必须保留标签格式。
 
 ---
 
@@ -49,24 +49,28 @@ ComfyUI 的工作流是图灵完备的，任何试图把参数抽象成开关的
 
 | 能力 | 说明 |
 | :--- | :--- |
-| **工作流热切换** | 后台下拉框、`/comfy_use` 指令都能切，**不需要重载插件** |
-| **节点 ID 自动识别** | 换工作流后忘记改 ID 也不会画错——正向节点只认采样器的 positive 连线，且绝不写入负面节点 |
-| **超时可配置** | 高步数工作流单张跑 20 分钟很常见，超时上限默认 1800 秒且可在后台改 |
-| **LLM 智能绘图** | 自然语言 → 英文 Danbooru tags → 出图，全自动，无需用户写 tag |
-| **多图分段** | 一次回复里可以有多张图，文字与图片交替发送 |
-| **LoRA 堆控制** | 可选：把工作流里的 LoRA 清单注入提示词，让 LLM 自己挑 LoRA（含触发词） |
-| **分级敏感词** | `none / lite / full` 三档，群聊与私聊可分别设置，白名单群可逐群覆盖 |
-| **访问控制** | 群白名单、全局锁定、冷却时间、管理员特权（无视冷却/白名单/敏感词） |
-| **视图页** | WebUI 插件页自带「ComfyUI 画图」视图：状态总览、历史画廊（缩略图加载）、原图查看/下载、切换工作流、删除记录与图片 |
-| **三页视图** | WebUI 左侧侧边栏切换「文生图 / 图生图 / 反推」，记住上次停留的页；原画图页能力全在文生图页 |
-| **图片反推 tag** | 上传图或挑历史图跑 `wd_reverse_api.json`，返回 14 个分类的 Danbooru tag（角色/画师/服装/姿势/表情/背景…），单击复制单个 tag、一键复制全部 |
-| **暂停节点自动剪枝** | 含 `DanbooruTextPassthrough`（导出 API 后要手动点「继续」）的工作流会被自动剪掉该节点及全部下游，不改文件即可 API 调用 |
-| **WebUI 图生图** | 选图 + 提示词（可留空）+ 重绘力度（0–100）+ 可选 LoRA，直接出图并写入历史（来源标记「WebUI 图生图」） |
-| **图生图独立工作流** | 图生图页可单独挑一个工作流，不切换、不影响文生图正在用的那个；不选则跟随当前工作流，QQ 指令行为不变 |
-| **图生图独立模型** | 同一个工作流下还能单独挑本次用的 Checkpoint / UNet，候选按该工作流的加载器实时过滤；只改本次提交的副本，不写回工作流 JSON，QQ 指令行为不变 |
-| **停止任务** | 文生图 / 图生图 / 反推三页都有「停止」按钮：点了立刻通知 ComfyUI 删掉队列项并中断正在跑的采样，任务收敛为「已停止」，不会白等超时 |
-| **图生图重绘** | 收到图片后把当前工作流改造成 img2img：自动上传图片、注入 `LoadImage + VAEEncode`、把采样器重指向编码潜空间并按力度重绘；原生图生图工作流则直接填它自带的 `LoadImage`，原图画布保留 |
-| **标签自净** | `<pic>` `<think>` `<render>` `<final>` `<system_reminder>` 等包裹标签一律剥离，不会漏到聊天里 |
+| **工作流热切换** | 后台下拉框、`/comfy_use` 指令都能切换，无需重载插件 |
+| **节点 ID 自动识别** | 换工作流后忘记改 ID 也不会写错节点：正向提示词只认采样器的 positive 连线，不写负面节点 |
+| **LLM 智能绘图** | 自然语言 → 英文 Danbooru tags → 出图；`<pic>` 正则提取兼容各类模型 |
+| **多图分段** | 一次回复可包含多张图，文字与图片交替发送 |
+| **LoRA 与模型控制** | LLM 可选 LoRA；WebUI 可从当前工作流列出模型 / LoRA 候选，并只影响本次生成 |
+| **分级敏感词** | `none / lite / full` 三档，群聊与私聊分别设置，白名单群可逐群覆盖 |
+| **访问控制** | QQ 群白名单、锁定、冷却、管理员特权；WebUI 使用独立的 Dashboard 管理员 / 允许名单 |
+| **文生图工作台** | 提示词、LoRA、seed / steps / CFG / sampler / scheduler、宽高、模型选择；生成前预检，可中途停止 |
+| **图生图工作台** | 上传或选历史图、提示词可留空、0–100% 重绘力度、可选宽高 / 参数，可临时指定工作流与模型；停止按钮中止任务 |
+| **图片反推** | 上传图或挑历史图运行反推工作流，按 14 类展示 Danbooru tag；可编辑结果，并写入文生图或图生图输入框 |
+| **任务队列** | 每用户并发与会话总量有上限；WebUI 与 QQ 指令 / LLM 出图触发的任务统一显示，管理员可查看并停止跨用户任务；任务结束后按 TTL 回收终态记录 |
+| **出图历史** | 搜索、按工作流 / 模型 / 来源 / 收藏筛选（受控下拉可反复点选或输入过滤）、分页、批量删除；列表返回收藏与筛选项 |
+| **元数据导出** | 单张详情可复制提示词、下载带 iTXt 元数据的 PNG、按参数重跑；也可导出 JSON |
+| **工作流管理** | WebUI 校验、上传（支持覆盖前备份）、重命名、删除；主 JSON 与步骤 / LoRA sidecar 一起处理 |
+| **安全备份** | 尺寸修改、模型切换、工作流覆盖 / 删除前备份；备份按每个工作流保留上限回收 |
+| **系统监控** | ComfyUI 在线状态、版本、系统 / 设备显存、队列、插件任务与最近错误 |
+| **超时与取消** | 等待出图时长可配；取消按 prompt_id 定向删除排队项或中断运行项，预取消不会再提交 |
+| **图生图重绘** | 通用工作流自动上传并接入 `LoadImage + VAEEncode`；原生图生图工作流保留原图画布与专用采样阶段 |
+| **标签自净** | `<pic>` `<think>` `<render>` `<final>` `<system_reminder>` 等包裹标签剥离；历史清理保留思考 / 图片 / 工具等非文本 parts |
+| **进程启停** | 仅结束经进程指纹核验、由插件启动的自有进程；外部进程占用端口时只报错，不再按端口误杀 |
+| **启动日志清理** | 启动时清理超过 30 天的 `comfyui_*.log`，可配置保留天数，不删除非日志文件 |
+| **远程鉴权** | 可选 API Key、认证头、附加请求头、TLS 校验与查询超时，所有引擎 HTTP 请求统一使用 |
 
 ---
 
@@ -163,6 +167,8 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 
 切换只改内存，**不写回配置文件**——重启或重载插件后会回到后台配置里选的那个工作流。
 
+工作流文件名支持中文、字母、数字、下划线、点、连字符和文件名内部的普通空格（例如 `My Workflow.json`、`示例 工作流.json`）；路径分隔符、`..`、冒号、控制字符、尾部空格以及 `.steps.json` / `.lora.json` 辅助文件仍会被拒绝。
+
 ---
 
 ## 五、使用方式
@@ -212,31 +218,27 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 - 模型把思考过程写进正文（“我需要先给出 pic prompt…”）时，这些**导演笔记**会被兜底剥离；
 - 标签被剥掉后残留的英文格式词（`then` / `then body text.`）也会被清掉，前提是它后面紧跟中文正文。
 
-### 5.4 WebUI 三页视图
+### 5.4 WebUI 工作台与权限
 
-插件页左侧侧边栏有三个页面，刷新后停在上次待的那一页：
+插件页左侧有「文生图 / 图生图 / 反推」三页，刷新后会停在上次停留的页面：
 
-| 页面 | 干什么 |
+| 页面 | 主要能力 |
 | :--- | :--- |
-| **文生图** | 状态总览、切换工作流、切换 Checkpoint/UNet、单次生成（提示词 + LoRA）、出图尺寸、历史画廊；生成中可随时「停止生成」 |
-| **图生图** | 选图（本地上传或历史图）→ 提示词（可留空）+ 重绘力度（0–100%）+ 可选 LoRA → 重绘，中途可「停止重绘」；还能单独指定本次用的**工作流**与**模型** |
-| **反推** | 选图（本地上传或历史图）→ 跑反推工作流 → 按 14 个分类展示 Danbooru tag，单击任意 tag 即复制；中途可「停止反推」 |
+| **文生图** | 状态与系统监控、切换当前工作流与模型、提示词 / LoRA / 生成参数、尺寸、预检、生成 / 停止、队列、历史画廊 |
+| **图生图** | 上传或选历史图 → 提示词（可留空）+ 重绘力度（0–100%）+ 可选 LoRA / 参数 / 宽高；可临时选择本次工作流与模型 |
+| **反推** | 上传或选历史图 → 选择反推工作流 → 在线查询开关 → 分类 tag；可编辑 tag 并写入文生图 / 图生图输入框 |
 
-图生图页那两个下拉框都**只作用于本页这一次重绘**：不选就跟随当前设置，选了也不会切换文生图正在用的工作流，更不会写回工作流 JSON。QQ 的 `/图生图` 指令完全不受它们影响。
+图生图的工作流与模型下拉框只影响本次页面重绘，不会切换文生图当前工作流，也不写回工作流 JSON。
 
-**关于重绘力度与停止任务：** 重绘力度接受 **0%–100%** 全区间，两头都是真能跑的行为，不是靠拒绝换来的：
+出图历史的工作流、模型、来源筛选是受控下拉列表：选中某项后再次点击或展开仍会显示全部候选项，无需先清空输入框；在输入框中输入文字才会过滤候选项，清空输入或重置筛选恢复全部，列表关闭不改变已选筛选条件。
 
-- **0% = 不重绘。** 插件不再走「上传原图 → `VAEEncode` 编码成采样潜空间」那条路，而是让采样器改从空潜空间起步，等于用所选模型按提示词从零画一张。
-  - 通用工作流的采样器本来就接在空潜空间上（`EmptyLatentImage` / `EmptySD3LatentImage` / `EmptyFlux2LatentImage`），照旧即可。
-  - **原生图生图工作流**（自带 `LoadImage` + `VAEEncode`，例如 `K2-Anything2Real-V3_api.json`）本身没有空潜空间，插件会自动补一个 `Empty*Latent*` 节点并把**图生图采样阶段**指过去（该阶段原本写死的 `denoise` 一并归 1.0）；它的原图仍然填进工作流自带的 `LoadImage`，作为编辑模型的条件参考，所以 0% 也不会把原图彻底丢掉。节点类别按工作流里实际加载的 VAE / UNet 名称判定（`qwen` / `flux` / `sd3` / `krea` 走 16 通道，`sd15` / `sdxl` / `anything` 走 4 通道），提交前再向 ComfyUI 的 `/object_info` 确认该类存在。
-  - 多级采样（先重绘、再细化）只改**第一级**，细化阶段的潜空间来源保持原样，否则会把已经画好的中间结果丢掉。
-  - 只有真的连采样节点都没有的工作流才在提交前报错说明。
-- **100% = 完全重画。** 仍然按原图尺寸编码潜空间，但 `denoise` 写 1.0；原生图生图工作流同样会把图生图采样阶段的 `denoise` 覆盖成 1.0（否则它还会沿用工作流里写死的 0.18，等于只做了轻微调整）。
-- **描述留空**时，通用工作流保留它自带的提示词文本，原生图生图工作流保留它自己的编辑指令。
+提交前预检会检查工作流读取、正向提示词、LoRA 解析、参数可覆写、尺寸范围以及 ComfyUI 在线 / 节点 / 模型。存在阻断项时任务不会创建；预检可临时离线，但提交生成要求服务可用。
 
-中间值就是常规 img2img，数值越低越贴原图。前端只拦 `< 0` 与 `> 100`，后端 `page_img2img`、`_apply_img2img`、配置读取与 QQ `/comfy_redraw` 的力度解析（`0~1`）全部同步放开。
+任务队列：同一用户同时进行的 WebUI 任务数受 `webui_max_concurrent_per_user` 限制，WebUI 任务总会话上限为 `webui_max_queue_size`。WebUI 页面任务，以及 QQ 指令与 LLM 出图触发的任务都登记在同一队列，QQ 任务归属显示为 `qq:<发送者 ID>`，不占用 WebUI 并发 / 总量限额。返回任务带队列位置，完成 / 失败 / 取消的任务在 TTL 后回收；插件重启不持久化任务记录，界面以 ComfyUI 远端队列补充实时状态。普通用户只能看到并停止自己的 Dashboard 任务；WebUI 管理员勾选「查看全部用户任务（管理员）」后可查看全部 WebUI 与 QQ 任务，并停止任意任务。
 
-三页的「停止」按钮走 `page/cancel` 路由：置位任务取消标记后，后端在下一次轮询里对 ComfyUI 发 `POST /queue {"delete": [prompt_id]}` 删掉排队项、再发 `POST /interrupt` 中断正在跑的采样，任务状态收敛为 `canceled`，提示语「已停止本次生成 / 重绘 / 反推」。停止只影响自己发起的任务（按 Dashboard 身份校验），已结束的任务重复点停止是幂等的。
+「管理工作流」需要 WebUI 管理员：支持读取本地 JSON、粘贴或校验、上传（同名覆盖前备份）、重命名和删除。当前使用的工作流不能被删除，至少保留一个工作流；主 JSON 旁的 `.steps.json` 与 `.lora.json` 会随同重命名、备份与删除。
+
+**WebUI 身份独立于 QQ**：管理员只认 `control.webui_admin_users` 中填写的 **Dashboard 用户名**，不是 QQ 号。非管理员受 `webui_allow_users` 与 `lockdown` 控制。管理员操作（工作流修改、模型 / 尺寸切换、查看他人队列、删除 / 导出他人历史等）会记录到审计日志；默认不写完整提示词或凭据。
 
 ### 5.5 图片反推 tag
 
@@ -254,11 +256,13 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 # WebUI：反推页选图 →「开始反推」
 ```
 
-- 默认工作流是内置的 `wd_reverse_api.json`（`WD14TaggerPlus` + `DanbooruTagClassifier`）。插件会扫描 `workflow/` 下所有含这两个节点的 JSON 作为候选，你也可以在反推页下拉框里换成自己的。
-- `DanbooruTextPassthrough` 这类节点在 API 提交时会一直等前端点「继续」。反推前会自动剪掉它**和它的全部下游节点**，日志里会写明剪掉了哪些 ID，你的工作流文件不用改。
-- 在线查询默认关闭，只查本地标签库，单张约 **2 秒**；勾选「启用 Danbooru 在线查询」或把配置 `enable_api_query` 改成 `true` 后，每个本地未命中的 tag 都可能等 10 秒超时。
-- QQ 侧结果超过 1800 字会自动降级成「各分类数量 + 去 WebUI 看完整 tag」，避免刷屏。
-- 反推用的工作流不会出现在文生图 / 图生图的工作流列表里（判定按内容：含反推节点且不含采样节点即视为反推专用）。
+- 默认工作流是内置的 `wd_reverse_api.json`（`WD14TaggerPlus` + `DanbooruTagClassifier`）。插件会扫描工作流目录下含这两个节点的 JSON 作为候选，也可在反推页切换。
+- `DanbooruTextPassthrough` 这类暂停节点及其全部下游会在提交前剪掉，不改工作流文件；日志会写明被剪节点 ID。
+- 在线查询默认关闭，只查本地标签库，单张约 2 秒；开启后本地未命中的 tag 可能等待在线查询超时。
+- 页面取消按任务定向处理；反推输入图写入临时文件，任务结束后清理。
+- QQ 侧返回全部 tag，超长文本按 1300 字左右分条发送，不再降级为「只看 WebUI」。
+- 反推专用工作流不会出现在文生图 / 图生图的工作流列表中（按内容判断：含反推节点且不含采样节点）。
+- WebUI 反推结果可编辑：添加或删除 tag 后可写入文生图提示词或图生图描述；写入动作只修改当前页面输入框。
 
 ---
 
@@ -310,6 +314,19 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 | :--- | :--- | :--- |
 | `server_address` | `127.0.0.1:8188` | ComfyUI 服务地址。自动补 `http://`、去尾部 `/`、去首尾空格 |
 
+#### 远程连接鉴权 `remote_api`
+
+| 配置项 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `api_key` | 空 | 可选。为空时按原样连接，不附加认证头 |
+| `header_name` | `Authorization` | 认证请求头名称；使用网关要求的自定义头时可改为 `X-API-Key` |
+| `api_key_prefix` | `Bearer ` | API Key 前缀（注意末尾空格）。使用 `X-API-Key` 这类直接放值的请求头时可留空 |
+| `extra_headers` | 空 | 额外请求头，每行 `Header: value`；与已配置的认证头同名时以认证头为准，用于网关路由等非机密信息 |
+| `verify_ssl` | `true` | 验证 HTTPS 证书。使用自签名证书且确实了解风险时才关闭 |
+| `request_timeout_seconds` | `30` | 查询队列 / 状态、上传、提交等单次请求的超时；生成长任务仍由 `workflow_settings.timeout_seconds` 控制 |
+
+远程配置只影响插件发往 ComfyUI 的 HTTP 请求，不会上传到前端；请勿在日志、截图或分享的配置中暴露 API Key。模型加载所需的文件路径与模型仍由 ComfyUI 端负责。
+
 ### 7.2 工作流设置 `workflow_settings`
 
 | 配置项 | 默认值 | 说明 |
@@ -323,7 +340,7 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 
 **关于超时**：ComfyUI 的耗时完全取决于你的显卡与工作流。50 步 1.5MP 的 Flux 工作流实测单张要 **1100–1200 秒**，旧版本硬编码 300 秒，所以必然误报“生成超时”。现在默认 1800 秒，不够就继续调大。
 
-**关于工作流备份**：在 WebUI 「出图尺寸」卡保存宽高、或在 WebUI/指令里切换 Checkpoint/UNet 时，插件会先把当前工作流复制一份到 `workflow_backups/` 再改写。备份按工作流分组回收——每个工作流最多 `max_backups` 份（两类备份合计），满了就删最旧的，所以长期使用也不会越攒越多。想保留更久就调大这个值，想更省磁盘就调小到 3~5。
+**关于工作流备份**：在 WebUI 保存出图尺寸、在 WebUI / 指令里切换 Checkpoint 或 UNet、以及 WebUI 覆盖上传或删除工作流前，插件会先把受影响的当前工作流备份到 `workflow_backups/`（覆盖 / 删除同时备份主 JSON 与 `.steps.json`、`.lora.json` 附属文件）。备份按每个工作流分组回收——最多保留 `max_backups` 份，满了删最旧的，避免无限累积；想保留更久就调大，想省磁盘可调到 3~5。
 
 如果模型走的是**工具调用**路径出图，还要同步调大 AstrBot 的 `工具调用超时时间`（`agent_runner.config.misc.tool_call_timeout`，默认 120 秒），否则框架会在插件之前就把这次调用掐断。
 
@@ -367,60 +384,67 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 
 ### 7.5 访问控制 `control`
 
+QQ 侧与 WebUI 侧的身份和权限分开：
+
 | 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `admin_ids` | 空 | 管理员 QQ 号列表 |
-| `whitelist_group_ids` | 空 | 允许使用的群号列表。**留空 = 所有群都不允许**（私聊不受此限制）。可用 `/comfy_wl` 指令动态增删，改动即时写回此配置 |
-| `cooldown_seconds` | `35` | 每个用户的冷却时间 |
+| `admin_ids` | 空 | QQ 管理员号列表，只用于 QQ 指令 / 自动绘图权限 |
+| `webui_admin_users` | 空 | WebUI 管理员 **Dashboard 用户名** 列表。与 QQ 的 `admin_ids` 不互通，**不要把 QQ 号填在这里** |
+| `webui_allow_users` | 空 | WebUI 允许名单。留空 = 未开启 lockdown 时所有已登录 Dashboard 用户可用；非空时只允许名单内用户（管理员始终可用） |
+| `whitelist_group_ids` | 空 | QQ 允许使用的群号。留空 = 所有群都不允许（私聊不受此限制）；可用 `/comfy_wl` 动态增删 |
+| `cooldown_seconds` | `35` | QQ 每用户生成冷却秒数；WebUI 独立按 Dashboard 身份冷却 |
 | `default_group_policy` | `full` | 白名单群的默认敏感词等级 |
-| `default_private_policy` | `full` | 私聊的默认敏感词等级 |
-| `lockdown` | `false` | 全局锁定：开启后仅管理员可用 |
-| `lockdown_command_enabled` | `true` | 是否允许用 `/comfy_lock` 动态切换锁定 |
+| `default_private_policy` | `full` | QQ 私聊的默认敏感词等级 |
+| `lockdown` | `false` | 全局锁定。QQ 侧只允许 `admin_ids`；WebUI 侧只允许 `webui_admin_users`，非管理员在提交、管理、查看队列等操作都会被拒 |
+| `lockdown_command_enabled` | `true` | 管理员是否可用 `/comfy_lock` 动态切换锁定 |
+| `webui_max_concurrent_per_user` | `2` | 每个 Dashboard 用户同时进行（排队 / 运行 / 停止中）的 WebUI 任务上限，至少 1 |
+| `webui_max_queue_size` | `20` | 所有 WebUI 用户共享的任务上限，达到后新任务返回队列已满，至少 1 |
+| `webui_task_ttl_seconds` | `3600` | 已结束 / 失败 / 取消任务记录在内存中保留的秒数，超过后回收，至少 60 |
+| `webui_audit_enabled` | `true` | 是否把管理员操作写入 `audit/audit.jsonl`（时间、身份、动作、结果等，不记录 API Key / 完整提示词） |
 
-`admin_bypass` 子项（管理员特权，默认全开）：
+`admin_bypass` 子项（仅管理员，默认全开）：
 
 | 子项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `whitelist` | `true` | 管理员无视群白名单 |
-| `cooldown` | `true` | 管理员无视冷却 |
+| `whitelist` | `true` | 管理员无视 QQ 群白名单 |
+| `cooldown` | `true` | 管理员无视生成冷却 |
 | `sensitive_words` | `true` | 管理员无视敏感词 |
 
----
+**升级提醒**：从 v3.x 升到 v4.0.0 后，原来的 QQ `admin_ids` 不会自动变成 WebUI 管理员。先在配置里填写 Dashboard 登录用户名到 `webui_admin_users`，否则没人能执行 WebUI 管理工作流、切换模型等管理员操作。若暂未填写管理员且开启了 `lockdown`，WebUI 非管理员功能会按规则受限。
 
 ### 7.6 ComfyUI 进程启停 `comfyui_process`
 
-管理员可在 QQ 里用指令启动/关闭本机 ComfyUI（仅当 `server_address` 为 `127.0.0.1`/`localhost` 等本机地址时可用）：
+管理员可在 QQ 里用指令启动 / 关闭本机 ComfyUI（仅当 `server_address` 为本机地址时可用）：
 
 - `/comfy_start`（别名 `/comfy启动`、`/启动comfyui`）：启动并等待端口可连接
-- `/comfy_stop`（别名 `/comfy关闭`、`/关闭comfyui`、`/停止comfyui`）：结束启动的进程树及监听该端口的进程
+- `/comfy_stop`（别名 `/comfy关闭`、`/关闭comfyui`、`/停止comfyui`）：只结束由本插件启动、且 PID / 进程创建时间 / 命令行指纹核验通过的自有进程树；端口被外部进程占用时返回错误，**不会按端口杀掉无关进程**
 - `/comfy_status`（别名 `/comfy状态`）：查看运行状态、PID、启动方式与最近日志
 
 | 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `enabled` | `true` | 是否允许用 QQ 指令启停 |
-| `comfyui_dir` | 空 | ComfyUI 便携版根目录（里面有 `ComfyUI\` 与 `python_embeded\`，如 `E:\AI`），也可填 `E:\AI\ComfyUI` 或 `.bat` 文件路径 |
-| `launch_script` | 空 | 可选，显式指定启动脚本（如 `E:\AI\AutoLaunch_ComfyUI.bat`），优先于自动查找 |
-| `launch_args` | `--reserve-vram 2.0 --enable-dynamic-vram --auto-launch --port {port}` | 直接以 `python_embeded\python.exe main.py` 启动时传给 `main.py` 的参数，`{port}` 会替换为端口 |
+| `comfyui_dir` | 空 | ComfyUI 便携版根目录（里面有 `ComfyUI` 与 `python_embeded`，如 `E:/AI`），也可填 `E:/AI/ComfyUI` 或批处理文件路径 |
+| `launch_script` | 空 | 可选，显式指定启动脚本（如 `E:/AI/AutoLaunch_ComfyUI.bat`），优先于自动查找 |
+| `launch_args` | `--reserve-vram 2.0 --enable-dynamic-vram --auto-launch --port {port}` | 直接以 `python_embeded/python.exe main.py` 启动时传给 `main.py` 的参数，`{port}` 替换为端口 |
 | `port` | `8188` | ComfyUI 端口，需与 `server_address` 的端口一致 |
 | `startup_timeout` | `120` | 启动后等待端口开放的最长秒数 |
 | `stop_timeout` | `20` | 停止后等待端口释放的最长秒数 |
+| `log_retention_days` | `30` | 启动日志保留天数。每次启动时清理修改时间超过该天数的 `logs/comfyui_*.log`（至少 1 天），当前启动日志及非日志文件不删除 |
 
-启动方式识别顺序：`launch_script` → `comfyui_dir` 根目录下的 `AutoLaunch_ComfyUI.bat`（便携版根目录下其它含 `comfy` 的 `.bat`）→ `python_embeded\python.exe main.py <launch_args>`。
-使用启动脚本时，脚本内的 `--port` 要与 `port` 配置一致（脚本原有参数不会被改动）。
-启动日志保存在插件数据目录的 `logs/comfyui_<时间>.log`，启动失败时回复会带日志末尾。
+启动方式识别顺序：`launch_script` → `comfyui_dir` 根目录下的 `AutoLaunch_ComfyUI.bat`（或其它含 `comfy` 的批处理）→ `python_embeded/python.exe main.py <launch_args>`。使用启动脚本时，脚本内 `--port` 要与 `port` 一致；脚本原有参数不会被改动。启动日志保存在插件数据目录的 `logs/comfyui_<时间>.log`；启动失败时回复附带日志末尾。进程状态写入 `logs/comfyui_process_state.json`。
+
+**已知限制**：若启动脚本自行分离（detach）出新的独立进程，插件可能无法取得可追踪的 PID / 指纹，`/comfy_stop` 会给出无法安全确认的提示，而不会猜测并杀进程。日志清理只在启动时执行，没有常驻定时器；POSIX 下的进程指纹实现尚未在真实 Linux / macOS 主机验证。
 
 ### 7.7 反推与页面图生图 `tag_reverse`
 
 | 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `workflow_file` | `wd_reverse_api.json` | 反推用的工作流文件名（放在 `plugin_data/.../workflow/` 下）。留空则用内置模板 |
-| `enable_api_query` | `false` | 是否让 `DanbooruTagClassifier` 走 Danbooru 在线查询。**默认关闭只用本地标签库，单张约 2 秒；打开后每个未命中本地的 tag 都可能等 10 秒超时** |
-| `img2img_denoise` | `55` | WebUI 图生图的默认重绘力度（百分数，范围 0–100；0 = 不重绘按文生图生成，100 = 完全重画） |
-| `timeout_seconds` | `600` | 反推超时（秒）。反推比出图快得多，不需要 1800 秒 |
+| `workflow_file` | `wd_reverse_api.json` | 反推用的工作流文件名（放在数据目录的 `workflow/` 下），留空则用内置模板 |
+| `enable_api_query` | `false` | 是否让 `DanbooruTagClassifier` 走 Danbooru 在线查询。默认关闭只用本地标签库；开启后本地未命中的 tag 可能等待在线查询超时 |
+| `img2img_denoise` | `55` | WebUI 图生图默认重绘力度（百分数，0–100；0 = 不重绘、按文生图生成，100 = 完全重画） |
+| `timeout_seconds` | `600` | 反推超时（秒） |
 
-反推页可以临时勾选「启用 Danbooru 在线查询（慢）」，覆盖这里的默认值；也可以在下拉框里换成你自己带 `WD14TaggerPlus` / `DanbooruTagClassifier` 的工作流。
-
----
+反推页可临时勾选「启用 Danbooru 在线查询（慢）」，覆盖这里的默认值；也可在下拉框换成自己的反推工作流。反推提交的查询开关优先使用当次请求的 `api_query`，其次才用配置默认值。图生图的 0% / 100% / 空描述规则与新宽高逻辑均按当前工作流能力校验；原生图生图工作流保留自身 `LoadImage`、编辑指令与后续高清修复阶段。
 
 ## 八、常见问题
 
@@ -443,7 +467,7 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 
 **Q：每次出的图都一模一样？**
 
-插件会自动改写名为 `seed` 或 `noise_seed` 的输入。如果你的工作流用自定义节点管种子，插件可能认不出来——把该节点改成标准 `KSampler`，或在 `seed` 命名上对齐。
+插件会自动改写名为 `seed` 或 `noise_seed` 的输入。标准 `KSampler`、`KSamplerAdvanced`，以及类名包含 `KSampler` 且带 `latent_image` 输入的自定义包装节点（如 `XB_KSampler`）都可被识别并覆写采样参数。若工作流使用完全不同的自定义采样节点，请检查输入名或改用标准 `KSampler`；无法确认结构时，面板会隐藏对应能力或由后端拒绝。
 
 **Q：换工作流之后提示词画错地方了 / 画到了负面词里？**
 
@@ -481,34 +505,43 @@ v2.6 已修：正向节点必须同时满足“是文本节点”且“不被任
 
 v3.1.0 已修：AstrBot 4.30.3 的 `@filter.command()` 只认单数 `alias=`，写成 `aliases=` 会被塞进 handler 的 `extras_configs` 而没有消费方。现在全部指令别名与主指令等价。
 
+**Q：点击切换工作流时提示「工作流文件名无效」？**
+
+文件名允许中文与内部空格（如 `我的 工作流.json`），但首尾空格、`/`、`\`、`..`、`:`、控制字符、超长名称和辅助文件仍会被视为无效。请按提示把文件改成合法名称后重试。
+
+**Q：WebUI 的队列里看不到 QQ 上发起的画图任务？**
+
+QQ 任务以 `qq:<发送者 ID>` 登记，普通用户只看到自己的 Dashboard 任务；WebUI 管理员请勾选队列面板的「查看全部用户任务（管理员）」，即可看到并停止所有 WebUI 与 QQ 任务。
+
+**Q：出图历史的筛选下拉框选了一项后，为什么看不到其他选项？**
+
+v4.0.0 已将其改为受控下拉列表：选定后再次点击、聚焦或展开仍会显示全部选项；直接输入文字才会过滤候选，清空输入或重置筛选恢复全部。
+
 ---
 ---
 
 ## 九、数据目录与升级
 
-从 v2.0 起，所有用户数据都在 `plugin_data` 下，**升级插件不会覆盖**：
+从 v2.0 起，用户数据都保存在 `plugin_data` 下，升级 / 覆盖插件代码不会删除这些数据：
 
 ```
 data/plugin_data/astrbot_plugin_comfyui/
-├── workflow/                       # 你的工作流（放这里）
+├── workflow/
 │   ├── workflow_api.json           # 插件自带模板，首次安装时复制
-│   ├── wd_reverse_api.json         # 插件自带反推模板，首次安装时复制
-│   ├── my_workflow_api.json        # 你自己导入的
+│   ├── wd_reverse_api.json         # 插件自带反推模板
+│   ├── my_workflow_api.json        # 用户工作流
 │   ├── my_workflow_api.steps.json  # 可选：步数覆盖配置
-│   └── workflow_backups/           # 改尺寸 / 换模型时的自动备份，按 max_backups 回收
-├── output/                         # 生成的图片历史
-├── thumb_cache/                    # WebUI 历史缩略图缓存（可删，会自动重建）
-├── history.jsonl                   # 出图历史（提示词 / 工作流 / 模型 / 来源）
-└── sensitive_words.json            # 敏感词库（可自行修改）
-
-data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
-├── main.py
-├── comfyui_api.py
-├── _conf_schema.json
-└── workflow/                     # 仅存放默认模板
+│   ├── my_workflow_api.lora.json   # 可选：LoRA sidecar
+│   └── workflow_backups/           # 尺寸 / 模型 / 工作流覆盖或删除前备份（主 JSON 与附属 sidecar）
+├── output/                         # 生成的图片（历史引用这里）
+├── thumb_cache/                    # WebUI 历史缩略图缓存（可删，会重建）
+├── history.jsonl                   # 出图历史（提示词 / 工作流 / 模型 / 来源 / 参数 / 收藏）
+├── sensitive_words.json            # 敏感词库
+├── audit/audit.jsonl               # WebUI 管理员操作审计（可关闭或清理旧记录）
+└── logs/                           # ComfyUI 启动日志与进程状态；启动时清理过旧日志
 ```
 
-后台填的所有配置（管理员、白名单、节点 ID、超时等）由 AstrBot 框架管理，升级同样不会丢。
+后台配置由 AstrBot 管理，升级插件代码不会丢。**升级到 v4.0.0 前先备份插件目录与 `plugin_data/astrbot_plugin_comfyui`**，替换代码后在 WebUI 重载插件；首次升级请填写 `control.webui_admin_users`（Dashboard 用户名），并按需检查 `remote_api`、`workflow_settings.max_backups`、`comfyui_process.log_retention_days` 新配置。历史 `history.jsonl` 的旧记录缺少新字段时按缺省处理；步骤 / LoRA sidecar 以当前工作流文件名匹配，重命名工作流请使用 WebUI 的管理功能以同步搬移附属文件。
 
 **从 v1.x 升级**：把旧插件目录 `workflow/` 里的 `.json` 挪到 `plugin_data/.../workflow/`，重载两次即可。
 
@@ -516,13 +549,12 @@ data/plugins/astrbot_plugin_comfyui/   # ⚠️ 插件代码，升级会覆盖
 
 ## 十、更新日志
 
-更新日志在 **[GitHub Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases)** 发布，并在 [CHANGELOG.md](CHANGELOG.md) 同步记录：每个 Release 的 tag（`vX.Y.Z`）与 `metadata.yaml` 里的 `version` 一一对应，Release 正文就是该版本的更新说明，插件市场详情页的「更新日志」页签直接读它。
+当前发布版本为 **v4.0.0**，对应 `metadata.yaml`；更新日志见 [CHANGELOG.md](CHANGELOG.md)。Releases 中的 tag（`vX.Y.Z`）与 `metadata.yaml` 的 `version` 一一对应，插件市场详情页的「更新日志」页签读取它。
 
-- 最新版本：[v3.2.0](https://github.com/Moussesang/astrbot_plugin_comfyui/releases/tag/v3.2.0)
-- 全部版本：[Releases 列表](https://github.com/Moussesang/astrbot_plugin_comfyui/releases)
-- 完整日志（v2.0 → v3.2.0，含旧版 README 与未发 Release 的版本）：[CHANGELOG.md](CHANGELOG.md)
+- 仓库版本与日志：[Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases)
+- 完整日志（v2.0 起）：[CHANGELOG.md](CHANGELOG.md)
 
-升级方式：覆盖 `main.py` / `metadata.yaml` / `README.md` 后在 AstrBot WebUI 重载插件；后台配置与 `plugin_data` 不受影响。
+升级方式：先备份旧插件目录与 `plugin_data`，再覆盖发布包内的全部文件（含新增的 `comfyui_core.py`、`comfyui_graph.py`，以及 `pages/comfyui/`、`data/t2i_templates/` 等页面与模板），在 AstrBot WebUI 重载插件；后台配置与 `plugin_data` 不受影响。v4 首次升级还需检查 `webui_admin_users` 与新增的 WebUI / 日志保留配置。
 
 ---
 

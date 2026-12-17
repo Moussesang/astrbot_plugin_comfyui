@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ComfyUI 画图</title>
-  <link rel="stylesheet" href="./style.css?v=20261206-v310" />
+  <link rel="stylesheet" href="./style.css?v=4.0.0" />
   <style>
     .size-editor { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; }
     .size-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #6b7280); }
@@ -25,7 +25,7 @@
         <span id="statusBadge" class="badge badge-unknown">检测中…</span>
       </div>
       <div class="header-actions">
-        <button id="refreshBtn" class="btn btn-ghost" title="刷新">⟳ 刷新</button>
+        <button id="refreshBtn" class="btn btn-ghost" type="button" title="刷新">⟳ 刷新</button>
       </div>
     </header>
 
@@ -40,9 +40,15 @@
         <button class="nav-item" type="button" data-panel="reverse">
           <span class="nav-ico">⌕</span><span class="nav-text">反推</span>
         </button>
+        <button class="nav-item" type="button" data-panel="queue">
+          <span class="nav-ico">▤</span><span class="nav-text">队列</span>
+        </button>
       </aside>
 
       <main class="panels">
+        <!-- 预检结果（生成 / 重绘共用） -->
+        <div id="preflightBox" class="preflight-box" role="status" aria-live="polite" hidden></div>
+
         <!-- ================= 文生图 ================= -->
         <div class="panel" id="panel-txt2img">
           <section class="card status-card">
@@ -57,7 +63,10 @@
           <section class="card">
             <div class="card-head">
               <h2>工作流</h2>
-              <span class="hint">点击切换当前工作流</span>
+              <div class="card-head-actions">
+                <span class="hint">点击切换当前工作流</span>
+                <button id="wfManageBtn" class="btn btn-small btn-ghost" type="button">管理工作流</button>
+              </div>
             </div>
             <div id="workflowList" class="workflow-list"><div class="empty">加载中…</div></div>
           </section>
@@ -84,8 +93,40 @@
               <span id="loraMeta" class="hint">读取 LoRA 候选中…</span>
             </div>
             <div id="loraControls" class="lora-controls"><div class="empty">加载 LoRA 候选中…</div></div>
+
+            <section class="param-card" id="genParamCard" aria-labelledby="genParamTitle">
+              <div class="param-head">
+                <h3 id="genParamTitle">生成参数</h3>
+                <span id="genParamMeta" class="hint">读取当前工作流默认参数…</span>
+              </div>
+              <div class="param-grid">
+                <label class="param-field">种子（Seed）
+                  <div class="param-seed-row">
+                    <input id="genSeed" type="number" min="0" step="1" inputmode="numeric" placeholder="留空 = 随机" aria-label="生成种子，留空表示随机" />
+                    <button id="genSeedRandom" class="btn btn-small btn-ghost" type="button" title="清空种子，每次随机">随机</button>
+                  </div>
+                </label>
+                <label class="param-field">步数（Steps）
+                  <input id="genSteps" type="number" min="1" max="200" step="1" inputmode="numeric" aria-label="生成步数" />
+                </label>
+                <label class="param-field">CFG
+                  <input id="genCfg" type="number" min="0" max="50" step="0.5" inputmode="decimal" aria-label="CFG 引导强度" />
+                </label>
+                <label class="param-field">采样器（Sampler）
+                  <select id="genSampler" aria-label="采样器"></select>
+                </label>
+                <label class="param-field">调度器（Scheduler）
+                  <select id="genScheduler" aria-label="调度器"></select>
+                </label>
+              </div>
+              <div class="param-foot">
+                <span class="hint">种子留空 = 每次随机；当前工作流不支持的参数会禁用并沿用工作流默认。</span>
+                <button id="genParamReset" class="btn btn-small btn-ghost" type="button">恢复工作流默认</button>
+              </div>
+            </section>
+
             <div class="draw-actions">
-              <button id="generateBtn" class="btn btn-primary" disabled>生成图片</button>
+              <button id="generateBtn" class="btn btn-primary" type="button" disabled>生成图片</button>
               <button id="generateCancel" class="btn btn-danger" type="button" disabled>停止生成</button>
               <button id="resetDrawBtn" class="btn btn-ghost" type="button">清空本次选择</button>
             </div>
@@ -117,7 +158,7 @@
               <label class="size-field">高
                 <input id="sizeH" type="number" min="64" max="4096" step="8" />
               </label>
-              <button id="saveSize" class="btn btn-primary" disabled>保存尺寸</button>
+              <button id="saveSize" class="btn btn-primary" type="button" disabled>保存尺寸</button>
             </div>
             <div class="size-note hint">保存会修改当前工作流文件（自动备份到 workflow_backups），并同步节点的画幅比例（aspect_ratio）与倍数要求（如 16 的倍数），下次出图即生效。</div>
           </section>
@@ -127,9 +168,56 @@
               <h2>出图历史</h2>
               <span id="historyMeta" class="hint"></span>
             </div>
+            <div id="histToolbar" class="hist-toolbar" role="search" aria-label="筛选出图历史">
+              <label class="hist-field hist-field-q">搜索
+                <input id="histQ" type="search" placeholder="提示词 / 文件名" autocomplete="off" />
+              </label>
+              <div class="hist-field">
+                <label for="histWorkflow">工作流</label>
+                <div class="hist-combo">
+                  <input id="histWorkflow" type="text" placeholder="全部" autocomplete="off" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="histWorkflowMenu" />
+                  <button id="histWorkflowToggle" class="hist-combo-toggle" type="button" aria-label="展开工作流选项" aria-expanded="false">▾</button>
+                  <div id="histWorkflowMenu" class="hist-combo-menu" role="listbox" aria-label="工作流选项" hidden></div>
+                </div>
+              </div>
+              <div class="hist-field">
+                <label for="histModel">模型</label>
+                <div class="hist-combo">
+                  <input id="histModel" type="text" placeholder="全部" autocomplete="off" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="histModelMenu" />
+                  <button id="histModelToggle" class="hist-combo-toggle" type="button" aria-label="展开模型选项" aria-expanded="false">▾</button>
+                  <div id="histModelMenu" class="hist-combo-menu" role="listbox" aria-label="模型选项" hidden></div>
+                </div>
+              </div>
+              <div class="hist-field">
+                <label for="histSource">来源</label>
+                <div class="hist-combo">
+                  <input id="histSource" type="text" placeholder="全部" autocomplete="off" role="combobox" aria-autocomplete="list" aria-haspopup="listbox" aria-expanded="false" aria-controls="histSourceMenu" />
+                  <button id="histSourceToggle" class="hist-combo-toggle" type="button" aria-label="展开来源选项" aria-expanded="false">▾</button>
+                  <div id="histSourceMenu" class="hist-combo-menu" role="listbox" aria-label="来源选项" hidden></div>
+                </div>
+              </div>
+              <label class="hist-field hist-field-sort">排序
+                <select id="histSort">
+                  <option value="newest">最新优先</option>
+                  <option value="oldest">最早优先</option>
+                </select>
+              </label>
+              <label class="toggle-field hist-fav-filter">
+                <input id="histFav" type="checkbox" />
+                <span>仅收藏</span>
+              </label>
+              <button id="histReset" class="btn btn-small btn-ghost" type="button">重置筛选</button>
+            </div>
+            <div id="histBatchBar" class="hist-batch-bar">
+              <span id="histSelMeta" class="hint">未选择</span>
+              <div class="hist-batch-actions">
+                <button id="histExport" class="btn btn-small btn-ghost" type="button" disabled>导出元数据 JSON</button>
+                <button id="histBatchDelete" class="btn btn-small btn-danger" type="button" disabled>批量删除</button>
+              </div>
+            </div>
             <div id="historyGrid" class="history-grid"><div class="empty">加载中…</div></div>
             <div class="load-more-row">
-              <button id="moreBtn" class="btn btn-ghost" hidden>加载更多</button>
+              <button id="moreBtn" class="btn btn-ghost" type="button" hidden>加载更多</button>
             </div>
           </section>
         </div>
@@ -203,8 +291,40 @@
               <span id="i2iLoraMeta" class="hint">读取 LoRA 候选中…</span>
             </div>
             <div id="i2iLoraControls" class="lora-controls"><div class="empty">加载 LoRA 候选中…</div></div>
+
+            <section class="param-card" id="i2iParamCard" aria-labelledby="i2iParamTitle">
+              <div class="param-head">
+                <h3 id="i2iParamTitle">重绘参数</h3>
+                <span id="i2iParamMeta" class="hint">读取当前工作流默认参数…</span>
+              </div>
+              <div class="param-grid">
+                <label class="param-field">种子（Seed）
+                  <div class="param-seed-row">
+                    <input id="i2iSeed" type="number" min="0" step="1" inputmode="numeric" placeholder="留空 = 随机" aria-label="重绘种子，留空表示随机" />
+                    <button id="i2iSeedRandom" class="btn btn-small btn-ghost" type="button" title="清空种子，每次随机">随机</button>
+                  </div>
+                </label>
+                <label class="param-field">步数（Steps）
+                  <input id="i2iSteps" type="number" min="1" max="200" step="1" inputmode="numeric" aria-label="重绘步数" />
+                </label>
+                <label class="param-field">CFG
+                  <input id="i2iCfg" type="number" min="0" max="50" step="0.5" inputmode="decimal" aria-label="重绘 CFG 引导强度" />
+                </label>
+                <label class="param-field">采样器（Sampler）
+                  <select id="i2iSampler" aria-label="重绘采样器"></select>
+                </label>
+                <label class="param-field">调度器（Scheduler）
+                  <select id="i2iScheduler" aria-label="重绘调度器"></select>
+                </label>
+              </div>
+              <div class="param-foot">
+                <span class="hint">种子留空 = 每次随机；不支持的参数会禁用并沿用所选工作流默认。</span>
+                <button id="i2iParamReset" class="btn btn-small btn-ghost" type="button">恢复工作流默认</button>
+              </div>
+            </section>
+
             <div class="draw-actions">
-              <button id="i2iBtn" class="btn btn-primary" disabled>开始重绘</button>
+              <button id="i2iBtn" class="btn btn-primary" type="button" disabled>开始重绘</button>
               <button id="i2iCancel" class="btn btn-danger" type="button" disabled>停止重绘</button>
               <button id="i2iReset" class="btn btn-ghost" type="button">清空本次选择</button>
             </div>
@@ -250,7 +370,7 @@
               </label>
             </div>
             <div class="draw-actions">
-              <button id="revBtn" class="btn btn-primary" disabled>开始反推</button>
+              <button id="revBtn" class="btn btn-primary" type="button" disabled>开始反推</button>
               <button id="revCancel" class="btn btn-danger" type="button" disabled>停止反推</button>
               <button id="revCopyAll" class="btn btn-ghost" type="button" disabled>复制全部 tag</button>
             </div>
@@ -259,27 +379,127 @@
 
           <section class="card" id="revOutCard" hidden>
             <div class="card-head">
-              <h2>反推结果</h2>
+              <h2>反推结果（可编辑）</h2>
               <span id="revOutMeta" class="hint"></span>
             </div>
+            <div id="revFilterBar" class="tag-filter-bar" role="group" aria-label="按分类筛选 tag"></div>
+            <div class="rev-add-row">
+              <label class="hint" for="revAddTag">添加 tag</label>
+              <input id="revAddTag" type="text" maxlength="200" placeholder="输入 tag，多个用逗号分隔" autocomplete="off" />
+              <button id="revAddTagBtn" class="btn btn-small btn-primary" type="button" disabled>添加</button>
+            </div>
             <div id="revCategories" class="tag-categories"></div>
+            <div class="rev-out-actions">
+              <button id="revToTxt2img" class="btn btn-small btn-ghost" type="button" disabled>写入文生图提示词</button>
+              <button id="revToImg2img" class="btn btn-small btn-ghost" type="button" disabled>写入图生图描述</button>
+              <span class="hint">只填充提示词并切换页面，不会自动提交生成。</span>
+            </div>
+          </section>
+        </div>
+
+        <!-- ================= 队列 / 系统监控 ================= -->
+        <div class="panel" id="panel-queue" hidden>
+          <section class="card">
+            <div class="card-head">
+              <h2>系统监控</h2>
+              <button id="queueRefresh" class="btn btn-small btn-ghost" type="button">⟳ 刷新</button>
+            </div>
+            <div class="status-grid monitor-grid">
+              <div class="status-item"><span class="label">ComfyUI 状态</span><span id="queueOnline" class="value">—</span></div>
+              <div class="status-item"><span class="label">插件版本</span><span id="queueVersion" class="value">—</span></div>
+              <div class="status-item"><span class="label">RAM（空闲 / 总量）</span><span id="queueRam" class="value">—</span></div>
+              <div class="status-item"><span class="label">显存（空闲 / 总量）</span><span id="queueVram" class="value">—</span></div>
+              <div class="status-item"><span class="label">ComfyUI 队列（运行 / 等待）</span><span id="queueRemote" class="value">—</span></div>
+              <div class="status-item"><span class="label">我的远程任务（运行 / 等待）</span><span id="queueOwnRemote" class="value">—</span></div>
+              <div class="status-item"><span class="label">插件活跃任务</span><span id="queuePluginActive" class="value">—</span></div>
+              <div class="status-item"><span class="label">ComfyUI 版本</span><span id="queueComfyVersion" class="value">—</span></div>
+            </div>
+            <div id="monDevices" class="monitor-devices hint"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>任务队列</h2>
+              <span id="queueMeta" class="hint">加载中…</span>
+            </div>
+            <div class="queue-toolbar">
+              <label id="queueAllWrap" class="toggle-field" hidden>
+                <input id="queueAll" type="checkbox" />
+                <span>查看全部用户任务（管理员）</span>
+              </label>
+            </div>
+            <div id="queueList" class="queue-list"><div class="empty">加载中…</div></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2>最近错误</h2>
+              <span class="hint">最近 10 条（已脱敏）</span>
+            </div>
+            <div id="queueErrors" class="monitor-errors hint">暂无错误</div>
           </section>
         </div>
       </main>
     </div>
   </div>
 
+  <!-- 工作流管理弹窗 -->
+  <div id="wfModal" class="modal-mask" hidden>
+    <div class="modal wf-modal" role="dialog" aria-modal="true" aria-labelledby="wfModalTitle">
+      <div class="modal-head">
+        <h3 id="wfModalTitle">工作流管理</h3>
+        <button id="wfCloseBtn" class="btn btn-ghost btn-small" type="button">✕ 关闭</button>
+      </div>
+      <div class="modal-body">
+        <div id="wfMsg" class="wf-msg hint" role="status" aria-live="polite" hidden></div>
+
+        <section class="wf-section">
+          <h4>上传 / 新建工作流</h4>
+          <div class="wf-upload-grid">
+            <label class="size-field">工作流文件名（xxx.json）
+              <input id="wfName" type="text" maxlength="128" placeholder="my_workflow.json" autocomplete="off" />
+            </label>
+            <label class="size-field">从本地读取 JSON（≤2MB）
+              <input id="wfJsonFile" type="file" accept=".json,application/json" />
+            </label>
+          </div>
+          <label class="size-field wf-json-field">或直接粘贴 API 格式工作流 JSON
+            <textarea id="wfJsonText" rows="6" spellcheck="false" placeholder='{"1": {"class_type": "KSampler", "inputs": { ... }}}'></textarea>
+          </label>
+          <div class="wf-upload-actions">
+            <label class="toggle-field">
+              <input id="wfUploadOverwrite" type="checkbox" />
+              <span>覆盖同名工作流（覆盖前自动备份）</span>
+            </label>
+            <div class="wf-btn-row">
+              <button id="wfValidateBtn" class="btn btn-small btn-ghost" type="button">校验 JSON</button>
+              <button id="wfUploadBtn" class="btn btn-small btn-primary" type="button">上传工作流</button>
+            </div>
+          </div>
+          <p class="hint">仅接受 API 格式（节点含 class_type）、不超过 2MB 的 .json 工作流；文件名不能包含路径与 .steps.json/.lora.json 辅助后缀；新工作流不会自动切换为当前。</p>
+        </section>
+
+        <section class="wf-section">
+          <h4>已有工作流</h4>
+          <div id="wfList" class="wf-modal-list"><div class="empty">加载中…</div></div>
+        </section>
+      </div>
+    </div>
+  </div>
+
   <!-- 详情抽屉 -->
   <div id="drawerMask" class="drawer-mask" hidden>
-    <aside class="drawer">
+    <aside class="drawer" role="dialog" aria-modal="true" aria-labelledby="dTime">
       <div class="drawer-head">
         <h3 id="dTime">图片详情</h3>
-        <button id="closeDrawer" class="btn btn-ghost">✕ 关闭</button>
+        <button id="closeDrawer" class="btn btn-ghost" type="button">✕ 关闭</button>
       </div>
       <div class="drawer-body">
         <div class="detail-img-wrap"><img id="dImg" alt="生成图" /></div>
         <dl class="detail-list">
-          <div class="detail-row"><dt>提示词</dt><dd><div id="dPrompt" class="prompt-text"></div><button id="copyPrompt" class="btn btn-small">复制提示词</button></dd></div>
+          <div class="detail-row"><dt>提示词</dt><dd><div id="dPrompt" class="prompt-text"></div><button id="copyPrompt" class="btn btn-small" type="button">复制提示词</button></dd></div>
+          <div class="detail-row"><dt>参数</dt><dd id="dParams">—</dd></div>
+          <div class="detail-row"><dt>收藏</dt><dd><button id="dFavorite" class="btn btn-small" type="button" aria-pressed="false" disabled>☆ 收藏</button></dd></div>
           <div class="detail-row"><dt>工作流</dt><dd id="dWorkflow">—</dd></div>
           <div class="detail-row"><dt>模型</dt><dd id="dModel">未记录</dd></div>
           <div class="detail-row"><dt>LoRA</dt><dd id="dLora">—</dd></div>
@@ -288,14 +508,16 @@
         </dl>
         <div class="drawer-foot">
           <a id="dDownload" class="btn btn-ghost" download>下载原图</a>
-          <button id="deleteImg" class="btn btn-danger">删除记录和图片</button>
+          <button id="dMeta" class="btn btn-ghost btn-small" type="button" disabled>下载带元数据 PNG</button>
+          <button id="dRerun" class="btn btn-primary btn-small" type="button" disabled>按此参数重跑</button>
+          <button id="deleteImg" class="btn btn-danger btn-small" type="button">删除记录和图片</button>
         </div>
       </div>
     </aside>
   </div>
 
-  <div id="toast" class="toast" hidden></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./app.js?v=20261206-tagrev-v310"></script>
+  <script src="./app.js?v=4.0.0"></script>
 </body>
 </html>

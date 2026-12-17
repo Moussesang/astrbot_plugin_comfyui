@@ -39,6 +39,41 @@
     revInfo: null,
     revBusy: false,
     revSource: null,
+    // v4.0.0 扩展状态
+    workflowsData: null,
+    generationDefaults: null,
+    genDefaultsWorkflow: "",
+    i2iDefaults: null,
+    i2iDefaultsWorkflow: "",
+    genDefaultsSeq: 0,
+    i2iDefaultsSeq: 0,
+    isAdmin: false,
+    queueReqSeq: 0,
+    queueRefreshing: false,
+    queuePollTimer: null,
+    queueData: null,
+    histSelected: {},
+    histSeq: 0,
+    histLoading: false,
+    histMoreLoading: false,
+    histExporting: false,
+    histBatchDeleting: false,
+    filterDebounceTimer: null,
+    revEdit: null,
+    revFilter: "*",
+    revLastTags: [],
+    wfValidating: false,
+    wfUploading: false,
+    wfItemBusy: {},
+    wfReturnFocus: null,
+    dFavBusy: false,
+    dMetaBusy: false,
+    dRerunBusy: false,
+    wfSwitching: false,
+    genDefaultsInFlight: "",
+    i2iDefaultsInFlight: "",
+    drawerSeq: 0,
+    favPending: {},
   };
 
   /* ---------- 基础工具 ---------- */
@@ -52,10 +87,20 @@
     return Promise.race([promise, timeout]).finally(function () { window.clearTimeout(timer); });
   }
 
+  function isPreflightData(value) {
+    return !!(value && typeof value === "object" && !Array.isArray(value)
+      && (Object.prototype.hasOwnProperty.call(value, "blocking")
+        || Object.prototype.hasOwnProperty.call(value, "server_online")
+        || Array.isArray(value.errors)
+        || Array.isArray(value.warnings)));
+  }
+
   function normalize(result, fallbackMessage) {
     if (result && typeof result === "object") {
       if (result.status === "error") throw new Error(result.message || fallbackMessage);
-      if (Object.prototype.hasOwnProperty.call(result, "ok")) {
+      if (result.status === "ok" && Object.prototype.hasOwnProperty.call(result, "data")) return result.data || {};
+      // 旧式 bridge 包装 {ok:true,data}/{ok:false,error}；预检数据本身也带 ok 字段，必须排除。
+      if (Object.prototype.hasOwnProperty.call(result, "ok") && !isPreflightData(result)) {
         if (!result.ok) throw new Error((result.error && result.error.message) || result.message || fallbackMessage);
         return result.data || {};
       }
@@ -96,21 +141,45 @@
   /* ---------- 状态卡 ---------- */
   function renderStatus(st) {
     state.status = st || {};
+    var hasStatus = !!(st && typeof st === "object" && Object.keys(st).length);
     var badge = $("statusBadge");
-    var alive = st && st.comfy_alive;
-    badge.textContent = alive ? "ComfyUI 已连接" : (st && st.server ? "ComfyUI 未连接" : "未检测");
-    badge.className = "badge " + (alive ? "badge-ok" : "badge-bad");
+    var alive = false;
+    if (hasStatus) {
+      alive = typeof st.online === "boolean" ? st.online : !!st.comfy_alive;
+    }
+    if (!hasStatus) {
+      badge.textContent = "未检测";
+      badge.className = "badge badge-unknown";
+    } else if (alive) {
+      badge.textContent = "ComfyUI 已连接";
+      badge.className = "badge badge-ok";
+    } else {
+      badge.textContent = st && st.server ? "ComfyUI 未连接" : "未检测";
+      badge.className = "badge badge-bad";
+    }
     $("stServer").textContent = (st && st.server) || "—";
     $("stWorkflow").textContent = (st && st.workflow) || "—";
     $("stSize").textContent = st && st.width && st.height ? st.width + " × " + st.height : "—";
     $("stCount").textContent = st ? String(st.total_images || 0) : "—";
+    state.isAdmin = !!(st && st.is_admin === true);
+    var allWrap = $("queueAllWrap");
+    if (allWrap) allWrap.hidden = !state.isAdmin;
+    if (!state.isAdmin && $("queueAll")) $("queueAll").checked = false;
+    renderMonitor(st);
   }
 
   /* ---------- 工作流 ---------- */
   function renderWorkflows(data) {
+    state.workflowsData = data || {};
     var box = $("workflowList");
     var items = (data && data.items) || [];
     var current = (data && data.current) || "";
+    if (!current) {
+      for (var ci = 0; ci < items.length; ci++) {
+        if (items[ci] && items[ci].is_current) { current = items[ci].file || ""; break; }
+      }
+    }
+    renderWfModalList(data || {});
     if (!items.length) {
       box.innerHTML = '<div class="empty">工作流目录为空</div>';
       return;
@@ -118,19 +187,29 @@
     box.innerHTML = "";
     items.forEach(function (wf) {
       var el = document.createElement("button");
+      el.type = "button";
       el.className = "wf-item" + (wf.file === current ? " active" : "");
+      el.dataset.file = wf.file || "";
       var name = document.createElement("div");
       name.className = "wf-name";
       name.textContent = wf.file;
       var meta = document.createElement("div");
       meta.className = "wf-meta";
-      meta.textContent = fmtTime(wf.mtime) + " · " + fmtSize(wf.size);
+      var parts = [fmtTime(wf.mtime), fmtSize(wf.size)];
+      if (wf.node_count !== undefined && wf.node_count !== null) parts.push(wf.node_count + " 节点");
+      if (wf.stage_count !== undefined && wf.stage_count !== null) parts.push(wf.stage_count + " 阶段");
+      if (wf.valid === false || wf.error) {
+        parts.push("无效：" + (wf.error || "解析失败"));
+        meta.className = "wf-meta wf-invalid";
+      }
+      meta.textContent = parts.join(" · ");
       var cur = document.createElement("div");
       cur.className = "wf-current";
       cur.textContent = wf.file === current ? "● 当前使用" : "";
       el.appendChild(name);
       el.appendChild(meta);
       if (wf.file === current) el.appendChild(cur);
+      if (wf.summary) el.title = String(wf.summary);
       el.addEventListener("click", function () { switchWorkflow(wf.file); });
       box.appendChild(el);
     });
@@ -144,15 +223,845 @@
   }
 
   function switchWorkflow(file) {
-    if (!window.confirm("切换当前工作流为：" + file + " ？")) return;
-    apiPost("page/switch-workflow", { file: file }).then(function (r) {
+    if (state.wfSwitching) { toast("正在切换工作流，请稍候"); return Promise.resolve(false); }
+    if (!window.confirm("切换当前工作流为：" + file + " ？")) return Promise.resolve(false);
+    state.wfSwitching = true;
+    return apiPost("page/switch-workflow", { file: file }).then(function (r) {
       toast(r.message || "已切换");
+      setCurrentWorkflowIdentity(file);
+      state.genDefaultsWorkflow = file;
+      state.generationDefaults = null;
+      loadGenerationDefaults(file);
       loadStatus();
-      loadWorkflows();
+      loadWorkflows({ skipDefaults: true });
       loadSize();
       loadModels();
       loadLoras();
-    }).catch(function (e) { toast("切换失败：" + (e.message || e)); });
+      loadI2iWorkflows().then(function () {
+        if (state.panel === "img2img") {
+          state.i2iLorasLoaded = false;
+          loadI2iModels();
+          loadI2iLoras();
+        }
+        if (!i2iWorkflowValue()) loadI2iDefaults();
+      });
+      return true;
+    }).catch(function (e) {
+      toast("切换失败：" + (e.message || e));
+      return false;
+    }).finally(function () {
+      state.wfSwitching = false;
+    });
+  }
+
+  /* ---------- 队列 / 系统监控（v4.0.0） ---------- */
+  var QUEUE_STATUS_TEXT = { queued: "排队中", generating: "生成中", running: "生成中", canceling: "正在取消", completed: "已完成", failed: "失败", canceled: "已取消" };
+  function isActiveQueueStatus(status) {
+    return status === "queued" || status === "generating" || status === "running" || status === "canceling";
+  }
+  function queueStatusClass(status) {
+    if (status === "completed") return "q-status q-status-ok";
+    if (status === "failed") return "q-status q-status-bad";
+    if (status === "canceled") return "q-status q-status-warn";
+    if (status === "canceling") return "q-status q-status-warn";
+    if (status === "queued" || status === "generating" || status === "running") return "q-status q-status-active";
+    return "q-status";
+  }
+  function finiteNumber(v) {
+    if (v === null || v === undefined || v === "") return null;
+    var n = Number(v);
+    return isFinite(n) ? n : null;
+  }
+  function formatByteSize(bytes) {
+    var n = finiteNumber(bytes);
+    if (n === null || n < 0) return "—";
+    if (n < 1024) return n + " B";
+    var units = ["KB", "MB", "GB", "TB"];
+    var i = -1;
+    do { n = n / 1024; i++; } while (n >= 1024 && i < units.length - 1);
+    return (n >= 100 ? n.toFixed(0) : n.toFixed(1)) + " " + units[i];
+  }
+  function formatDuration(seconds) {
+    var n = finiteNumber(seconds);
+    if (n === null || n < 0) return "—";
+    n = Math.floor(n);
+    if (n < 60) return n + " 秒";
+    var m = Math.floor(n / 60);
+    if (m < 60) return m + " 分 " + (n % 60) + " 秒";
+    var h = Math.floor(m / 60);
+    return h + " 小时 " + (m % 60) + " 分";
+  }
+  function freeTotalText(free, total) {
+    var t = finiteNumber(total);
+    var f = finiteNumber(free);
+    if (t === null && f === null) return "—";
+    return formatByteSize(f) + " / " + formatByteSize(t);
+  }
+
+  function paintRemote(remote) {
+    var remoteBox = $("queueRemote");
+    var ownBox = $("queueOwnRemote");
+    if (!remote || typeof remote !== "object") {
+      if (remoteBox) { remoteBox.textContent = "—"; remoteBox.title = ""; }
+      if (ownBox) { ownBox.textContent = "—"; ownBox.title = ""; }
+      return;
+    }
+    if (remote.online === false) {
+      if (remoteBox) {
+        remoteBox.textContent = "离线 / 不可用";
+        remoteBox.title = remote.error ? String(remote.error) : "";
+      }
+      if (ownBox) { ownBox.textContent = "离线"; ownBox.title = remote.error ? String(remote.error) : ""; }
+      return;
+    }
+    var running = finiteNumber(remote.running);
+    var pending = finiteNumber(remote.pending);
+    if (remoteBox) {
+      remoteBox.textContent = (running === null ? 0 : running) + " / " + (pending === null ? 0 : pending);
+      remoteBox.title = remote.error ? String(remote.error) : "";
+    }
+    var ownRunning = finiteNumber(remote.own_running);
+    var ownPending = finiteNumber(remote.own_pending);
+    if (ownBox) {
+      ownBox.textContent = ownRunning === null && ownPending === null ? "—" : (ownRunning === null ? 0 : ownRunning) + " / " + (ownPending === null ? 0 : ownPending);
+      ownBox.title = "";
+    }
+  }
+
+  function pluginVersionText(st) {
+    var v = st && st.version;
+    if (typeof v === "string" || typeof v === "number") return String(v) || "—";
+    if (v && typeof v === "object") {
+      var pick = v.plugin !== undefined ? v.plugin : (v.plugin_version !== undefined ? v.plugin_version : (v.version !== undefined ? v.version : v.name));
+      return pick === undefined || pick === null || pick === "" ? "—" : String(pick);
+    }
+    if (st && st.plugin_version !== undefined) return String(st.plugin_version);
+    return "—";
+  }
+
+  function renderMonitorErrors(st) {
+    var box = $("queueErrors");
+    if (!box) return;
+    var errors = [];
+    if (st && Array.isArray(st.recent_errors)) {
+      st.recent_errors.forEach(function (item) {
+        if (item === null || item === undefined || item === "") return;
+        if (typeof item === "string") errors.push(item);
+        else if (typeof item === "object") {
+          var time = item.time || item.ts || item.created_at || "";
+          var msg = item.message || item.error || item.detail || JSON.stringify(item);
+          errors.push((time ? "[" + fmtTime(time) + "] " : "") + msg);
+        } else errors.push(String(item));
+      });
+    }
+    if (st && st.remote_error) errors.push("远程队列：" + st.remote_error);
+    if (st && st.error) errors.push(String(st.error));
+    box.textContent = "";
+    if (!errors.length) {
+      box.textContent = "暂无错误";
+      return;
+    }
+    var shown = errors.slice(-10);
+    shown.forEach(function (text) {
+      var div = document.createElement("div");
+      div.className = "queue-error-item";
+      div.textContent = text;
+      box.appendChild(div);
+    });
+  }
+
+  function renderMonitor(st) {
+    var onlineBox = $("queueOnline");
+    var has = !!(st && typeof st === "object");
+    var online = has ? (typeof st.online === "boolean" ? st.online : (typeof st.comfy_alive === "boolean" ? st.comfy_alive : null)) : null;
+    if (onlineBox) {
+      onlineBox.textContent = online === true ? "在线" : (online === false ? "离线" : "未检测");
+      onlineBox.className = "value " + (online === true ? "mon-online" : (online === false ? "mon-offline" : ""));
+    }
+    var versionBox = $("queueVersion");
+    if (versionBox) versionBox.textContent = has ? pluginVersionText(st) : "—";
+    var sys = has && st.system && typeof st.system === "object" ? st.system : {};
+    var ramBox = $("queueRam");
+    if (ramBox) ramBox.textContent = has ? freeTotalText(sys.ram_free, sys.ram_total) : "—";
+    var devices = has && Array.isArray(st.devices) ? st.devices : [];
+    var vramFree = null;
+    var vramTotal = null;
+    var deviceTexts = [];
+    devices.forEach(function (d) {
+      if (!d || typeof d !== "object") return;
+      var f = finiteNumber(d.vram_free);
+      var t = finiteNumber(d.vram_total);
+      if (f !== null) vramFree = (vramFree === null ? 0 : vramFree) + f;
+      if (t !== null) vramTotal = (vramTotal === null ? 0 : vramTotal) + t;
+      var label = (d.index !== undefined && d.index !== null ? "#" + d.index + " " : "") + (d.name || d.type || "设备");
+      deviceTexts.push(label + "：" + (f === null && t === null ? "显存 —" : "空闲 " + formatByteSize(f) + " / 总量 " + formatByteSize(t)) + (d.type ? "（" + d.type + "）" : ""));
+    });
+    if (vramFree === null && vramTotal === null) {
+      vramFree = finiteNumber(sys.vram_free);
+      vramTotal = finiteNumber(sys.vram_total);
+    }
+    var vramBox = $("queueVram");
+    if (vramBox) {
+      vramBox.textContent = has ? freeTotalText(vramFree, vramTotal) : "—";
+      vramBox.title = deviceTexts.join("；");
+    }
+    var devBox = $("monDevices");
+    if (devBox) {
+      devBox.textContent = "";
+      if (!deviceTexts.length) devBox.textContent = has ? "未检测到可用设备" : "设备信息尚未加载";
+      else deviceTexts.forEach(function (text) {
+        var line = document.createElement("div");
+        line.textContent = text;
+        devBox.appendChild(line);
+      });
+    }
+    var queueObj = has ? (st.queue && typeof st.queue === "object" ? st.queue : st.remote) : null;
+    paintRemote(queueObj);
+    var activeBox = $("queuePluginActive");
+    if (activeBox) {
+      var plugin = has && st.plugin_tasks && typeof st.plugin_tasks === "object" ? st.plugin_tasks : null;
+      var active = plugin ? plugin.active : null;
+      if (typeof active === "number" || typeof active === "string") activeBox.textContent = active + " 个";
+      else if (Array.isArray(active)) activeBox.textContent = active.length + " 个";
+      else if (active === true) activeBox.textContent = "有任务运行";
+      else if (active === false) activeBox.textContent = "0 个";
+      else activeBox.textContent = "—";
+    }
+    var comfyBox = $("queueComfyVersion");
+    if (comfyBox) {
+      var cv = sys.comfyui_version || (has && st.comfyui_version) || (has && st.version && typeof st.version === "object" ? (st.version.comfyui || st.version.comfyui_version) : "");
+      comfyBox.textContent = cv ? String(cv) : "—";
+    }
+    renderMonitorErrors(st);
+  }
+
+  function renderQueue(data) {
+    data = data || {};
+    var items = Array.isArray(data.items) ? data.items : [];
+    var remote = data.remote && typeof data.remote === "object" ? data.remote : null;
+    if (remote) paintRemote(remote);
+    var limits = data.limits && typeof data.limits === "object" ? data.limits : {};
+    var activeCount = finiteNumber(data.active);
+    if (activeCount === null) {
+      activeCount = 0;
+      items.forEach(function (t) { if (t && isActiveQueueStatus(t.status)) activeCount++; });
+    }
+    var metaParts = ["进行中 " + activeCount];
+    var per = finiteNumber(limits.max_per_user);
+    var total = finiteNumber(limits.max_total);
+    if (per !== null) metaParts.push("每人上限 " + per);
+    if (total !== null) metaParts.push("总上限 " + total);
+    var showAll = state.isAdmin === true && $("queueAll") && $("queueAll").checked;
+    metaParts.push(showAll ? "范围：全部用户" : "范围：仅我的任务");
+    var meta = $("queueMeta");
+    if (meta) meta.textContent = metaParts.join(" · ");
+
+    var list = $("queueList");
+    if (!list) return;
+    list.textContent = "";
+    if (!items.length) {
+      list.innerHTML = '<div class="empty">暂无任务</div>';
+      return;
+    }
+    items.forEach(function (task) {
+      if (!task || typeof task !== "object") return;
+      var taskId = task.task_id !== undefined && task.task_id !== null && task.task_id !== "" ? String(task.task_id) : (task.id !== undefined && task.id !== null ? String(task.id) : "");
+      var status = typeof task.status === "string" ? task.status : "";
+      var item = document.createElement("div");
+      item.className = "queue-item";
+      item.dataset.taskId = taskId;
+
+      var head = document.createElement("div");
+      head.className = "queue-item-head";
+      var idEl = document.createElement("span");
+      idEl.className = "queue-id";
+      idEl.textContent = taskId || "（无任务 ID）";
+      var stEl = document.createElement("span");
+      stEl.className = queueStatusClass(status);
+      stEl.textContent = QUEUE_STATUS_TEXT[status] || status || "未知";
+      head.appendChild(idEl);
+      head.appendChild(stEl);
+      item.appendChild(head);
+
+      var fields = document.createElement("div");
+      fields.className = "queue-fields";
+      function addField(text) {
+        if (!text) return;
+        var f = document.createElement("span");
+        f.className = "queue-field";
+        f.textContent = text;
+        fields.appendChild(f);
+      }
+      addField("类型：" + (task.kind || "—"));
+      var ownerText = task.owner !== undefined && task.owner !== null && task.owner !== "" ? String(task.owner) : (state.isAdmin ? "未提供" : "本人");
+      addField("任务所有者：" + ownerText);
+      var pos = finiteNumber(task.queue_position);
+      if (pos !== null) addField("排队位置：" + pos);
+      addField("耗时：" + formatDuration(task.elapsed_seconds));
+      if (task.created_at !== undefined && task.created_at !== null && task.created_at !== "") addField("创建：" + fmtTime(task.created_at));
+      if (task.started_at !== undefined && task.started_at !== null && task.started_at !== "") addField("开始：" + fmtTime(task.started_at));
+      item.appendChild(fields);
+
+      if (task.message !== undefined && task.message !== null && String(task.message) !== "") {
+        var msg = document.createElement("div");
+        msg.className = "queue-msg";
+        msg.textContent = String(task.message);
+        item.appendChild(msg);
+      }
+      if (task.prompt) {
+        var pr = document.createElement("div");
+        pr.className = "queue-prompt hint";
+        pr.textContent = "提示词：" + String(task.prompt).slice(0, 160) + (String(task.prompt).length > 160 ? "…" : "");
+        item.appendChild(pr);
+      }
+
+      if (isActiveQueueStatus(status)) {
+        var actions = document.createElement("div");
+        actions.className = "queue-actions";
+        var cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "btn btn-small btn-danger queue-cancel-btn";
+        var canceling = status === "canceling";
+        var busyCancel = !!(state.queueCancelBusy && state.queueCancelBusy[taskId]);
+        cancelBtn.disabled = canceling || busyCancel;
+        cancelBtn.textContent = canceling || busyCancel ? "正在停止…" : "停止任务";
+        if (taskId) cancelBtn.addEventListener("click", function () { cancelQueueTask(task, cancelBtn); });
+        actions.appendChild(cancelBtn);
+        item.appendChild(actions);
+      }
+      list.appendChild(item);
+    });
+  }
+
+  function renderQueueError(e) {
+    var list = $("queueList");
+    if (list && !state.queueData) list.innerHTML = '<div class="empty">队列读取失败：' + escapeHtml(e && e.message ? e.message : String(e)) + "</div>";
+  }
+
+  function queuePollingNeeded() {
+    return state.panel === "queue" || state.generationBusy === true || state.i2iBusy === true || state.revBusy === true;
+  }
+
+  function stopQueuePollIfIdle() {
+    if (!queuePollingNeeded() && state.queuePollTimer) {
+      window.clearTimeout(state.queuePollTimer);
+      state.queuePollTimer = null;
+    }
+  }
+
+  function scheduleQueuePoll() {
+    if (state.queuePollTimer) window.clearTimeout(state.queuePollTimer);
+    state.queuePollTimer = window.setTimeout(function () {
+      state.queuePollTimer = null;
+      if (!queuePollingNeeded()) return;
+      loadQueue(false).then(function () {
+        if (queuePollingNeeded()) scheduleQueuePoll();
+        else stopQueuePollIfIdle();
+      });
+    }, 5000);
+  }
+
+  function ensureQueuePoll() {
+    if (!queuePollingNeeded()) return;
+    if (state.queuePollTimer) return;
+    loadQueue(false);
+    scheduleQueuePoll();
+  }
+
+  function loadQueue(manual) {
+    if (state.queueRefreshing) return Promise.resolve(state.queueData);
+    state.queueRefreshing = true;
+    var seq = ++state.queueReqSeq;
+    var btn = $("queueRefresh");
+    if (btn) { btn.disabled = true; btn.setAttribute("aria-busy", "true"); }
+    var params = {};
+    if (state.isAdmin === true && $("queueAll") && $("queueAll").checked) params.all = 1;
+    return apiGet("page/queue", params).then(function (data) {
+      if (seq !== state.queueReqSeq) return null;
+      state.queueData = data || {};
+      renderQueue(state.queueData);
+      return data;
+    }).catch(function (e) {
+      if (seq === state.queueReqSeq) {
+        if (manual) toast("刷新队列失败：" + (e.message || e));
+        renderQueueError(e);
+      }
+    }).finally(function () {
+      if (seq === state.queueReqSeq) {
+        state.queueRefreshing = false;
+        if (btn) { btn.disabled = false; btn.removeAttribute("aria-busy"); }
+      }
+    });
+  }
+
+  function refreshQueuePanel() {
+    loadStatus();
+    return loadQueue(true);
+  }
+
+  function cancelQueueTask(task, btn) {
+    var taskId = task && (task.task_id !== undefined && task.task_id !== null && task.task_id !== "" ? task.task_id : task.id);
+    if (!taskId) { toast("该任务缺少任务 ID，无法停止"); return; }
+    if (!state.queueCancelBusy) state.queueCancelBusy = {};
+    if (state.queueCancelBusy[taskId]) return;
+    state.queueCancelBusy[taskId] = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "正在停止…";
+    }
+    apiPost("page/cancel", { task_id: taskId }).then(function (r) {
+      toast((r && r.message) || "已发送停止请求");
+    }).catch(function (e) {
+      toast("停止任务失败：" + (e.message || e));
+    }).finally(function () {
+      delete state.queueCancelBusy[taskId];
+      if (state.panel === "queue" || queuePollingNeeded()) loadQueue(false);
+      else if (btn && btn.parentNode) {
+        var stillActive = isActiveQueueStatus(task.status) && task.status !== "canceling";
+        if (stillActive) { btn.disabled = false; btn.textContent = "停止任务"; }
+      }
+    });
+  }
+
+  /* ---------- 工作流管理弹窗（v4.0.0） ---------- */
+  function wfIssueText(item) {
+    if (item === null || item === undefined) return "";
+    if (typeof item === "string" || typeof item === "number") return String(item);
+    if (typeof item === "object") {
+      if (item.message) return String(item.message);
+      if (item.error) return String(item.error);
+      try { return JSON.stringify(item); } catch (e) { return String(item); }
+    }
+    return String(item);
+  }
+  function wfKeyBusy(key) {
+    return !!(state.wfItemBusy && state.wfItemBusy[key]);
+  }
+  function wfIsBusy() {
+    if (state.wfUploading === true || state.wfValidating === true) return true;
+    var map = state.wfItemBusy || {};
+    for (var k in map) {
+      if (Object.prototype.hasOwnProperty.call(map, k) && map[k]) return true;
+    }
+    return false;
+  }
+  function syncWfFormButtons() {
+    var busy = wfIsBusy();
+    var ids = ["wfValidateBtn", "wfUploadBtn", "wfCloseBtn"];
+    ids.forEach(function (id) {
+      var el = $(id);
+      if (el) el.disabled = busy;
+    });
+  }
+  function workflowCurrentFile(data) {
+    if (data && data.current) return String(data.current);
+    if (data && Array.isArray(data.items)) {
+      for (var i = 0; i < data.items.length; i++) {
+        if (data.items[i] && data.items[i].is_current) return String(data.items[i].file || "");
+      }
+    }
+    return currentWorkflowName();
+  }
+  function setWfMessage(text, kind) {
+    var box = $("wfMsg");
+    if (!box) return;
+    if (!text) {
+      box.hidden = true;
+      box.textContent = "";
+      box.className = "wf-msg hint";
+      box.setAttribute("role", "status");
+      return;
+    }
+    box.hidden = false;
+    var cls = kind === "error" ? "state-error" : (kind === "ok" ? "state-ok" : (kind === "warn" ? "state-warn" : "state-pending"));
+    box.className = "wf-msg " + cls;
+    box.textContent = String(text);
+    box.setAttribute("role", kind === "error" ? "alert" : "status");
+  }
+  function wfAnalysisInfo(data) {
+    var raw = data && typeof data === "object" ? data : {};
+    var analysis = raw.analysis && typeof raw.analysis === "object" ? raw.analysis : raw;
+    var warnings = [];
+    function addWarning(item) {
+      var t = wfIssueText(item).trim();
+      if (t && warnings.indexOf(t) < 0) warnings.push(t);
+    }
+    if (Array.isArray(raw.warnings)) raw.warnings.forEach(addWarning);
+    if (analysis !== raw && Array.isArray(analysis.warnings)) analysis.warnings.forEach(addWarning);
+    var invalid = raw.valid === false || raw.ok === false || analysis.valid === false;
+    var errorText = "";
+    if (analysis.error) { errorText = wfIssueText(analysis.error); invalid = true; }
+    if (!errorText && raw.error) { errorText = wfIssueText(raw.error); invalid = true; }
+    var parts = [];
+    if (analysis.valid === true) parts.push("校验通过");
+    else if (invalid) parts.push("校验未通过" + (errorText ? "：" + errorText : ""));
+    if (invalid && analysis.valid === true && errorText) parts.push("错误：" + errorText);
+    if (!invalid && errorText) parts.push("错误：" + errorText);
+    var nc = analysis.node_count !== undefined ? analysis.node_count : (raw.node_count !== undefined ? raw.node_count : null);
+    if (nc === null && Array.isArray(analysis.nodes)) nc = analysis.nodes.length;
+    if (nc !== null && nc !== undefined) parts.push(nc + " 个节点");
+    var sc = analysis.stage_count !== undefined ? analysis.stage_count : (raw.stage_count !== undefined ? raw.stage_count : null);
+    if (sc === null && Array.isArray(analysis.stages)) sc = analysis.stages.length;
+    if (sc !== null && sc !== undefined) parts.push(sc + " 个阶段");
+    if (!parts.length) {
+      if (typeof raw.summary === "string" && raw.summary.trim()) parts.push(raw.summary.trim().slice(0, 400));
+      else parts.push(invalid ? "校验未通过" : "校验完成（服务端未返回详细分析）");
+    }
+    return { analysis: analysis, warnings: warnings, invalid: invalid || warnings.length > 0 && invalid, summary: parts.join(" · ") };
+  }
+
+  function renderWfModalList(data) {
+    var box = $("wfList");
+    if (!box) return;
+    data = data || {};
+    var items = Array.isArray(data.items) ? data.items : [];
+    var current = workflowCurrentFile(data);
+    var busy = wfIsBusy();
+    box.textContent = "";
+    if (!items.length) {
+      box.innerHTML = '<div class="empty">暂无工作流，可在上方填写名称并上传 API 格式 JSON。</div>';
+      return;
+    }
+    items.forEach(function (wf) {
+      if (!wf || typeof wf !== "object") return;
+      var file = wf.file || "";
+      var row = document.createElement("div");
+      row.className = "wf-row";
+      row.dataset.file = file;
+      var info = document.createElement("div");
+      info.className = "wf-row-info";
+      var name = document.createElement("div");
+      name.className = "wf-name";
+      name.textContent = file;
+      info.appendChild(name);
+      var meta = document.createElement("div");
+      meta.className = "wf-meta hint";
+      var parts = [];
+      if (wf.mtime) parts.push(fmtTime(wf.mtime));
+      if (wf.size !== undefined && wf.size !== null) parts.push(fmtSize(wf.size));
+      if (wf.node_count !== undefined && wf.node_count !== null) parts.push(wf.node_count + " 个节点");
+      if (wf.stage_count !== undefined && wf.stage_count !== null) parts.push(wf.stage_count + " 个阶段");
+      if (wf.valid === true) parts.push("校验通过");
+      if (wf.valid === false) parts.push("校验未通过");
+      meta.textContent = parts.join(" · ") || "无附加信息";
+      info.appendChild(meta);
+      if (wf.error) {
+        var err = document.createElement("div");
+        err.className = "wf-meta wf-invalid";
+        err.textContent = "无效：" + wfIssueText(wf.error);
+        info.appendChild(err);
+      }
+      if (wf.summary) meta.title = String(wf.summary);
+      var isCurrent = wf.is_current === true || (current && file === current);
+      if (isCurrent) {
+        var cur = document.createElement("div");
+        cur.className = "wf-current-tag";
+        cur.textContent = "● 当前使用";
+        info.appendChild(cur);
+      }
+      row.appendChild(info);
+
+      var actions = document.createElement("div");
+      actions.className = "wf-row-actions";
+      var vBtn = document.createElement("button");
+      vBtn.type = "button";
+      vBtn.className = "btn btn-small btn-ghost";
+      vBtn.textContent = "校验";
+      vBtn.title = "仅校验，不写入磁盘";
+      vBtn.disabled = busy;
+      vBtn.addEventListener("click", function () { validateWorkflowModal(wf, vBtn); });
+      var rBtn = document.createElement("button");
+      rBtn.type = "button";
+      rBtn.className = "btn btn-small btn-ghost";
+      rBtn.textContent = "重命名";
+      rBtn.disabled = busy;
+      rBtn.addEventListener("click", function () { renameWorkflowModal(wf, rBtn); });
+      var dBtn = document.createElement("button");
+      dBtn.type = "button";
+      dBtn.className = "btn btn-small btn-danger";
+      dBtn.textContent = "删除";
+      dBtn.disabled = busy;
+      if (isCurrent) dBtn.title = "当前工作流不可删除，请先切换到其他工作流";
+      dBtn.addEventListener("click", function () { deleteWorkflowModal(wf, dBtn); });
+      actions.appendChild(vBtn);
+      actions.appendChild(rBtn);
+      actions.appendChild(dBtn);
+      row.appendChild(actions);
+      box.appendChild(row);
+    });
+  }
+
+  function openWfModal() {
+    try { state.wfReturnFocus = document.activeElement || null; } catch (e) { state.wfReturnFocus = null; }
+    $("wfModal").hidden = false;
+    setWfMessage("", "");
+    syncWfFormButtons();
+    renderWfModalList(state.workflowsData || {});
+    if (state.isAdmin !== true) setWfMessage("当前账号未标记为管理员；上传、重命名、删除等操作将由服务端鉴权，拒绝时在此显示原因。", "warn");
+    var nameInput = $("wfName");
+    if (nameInput && typeof nameInput.focus === "function") { try { nameInput.focus(); } catch (e) { /* ignore */ } }
+    loadWorkflows({ skipDefaults: true });
+  }
+
+  function closeWfModal() {
+    if (wfIsBusy()) { toast("工作流操作进行中，请稍候再关闭"); return; }
+    if (!$("wfModal").hidden) $("wfModal").hidden = true;
+    var target = state.wfReturnFocus;
+    state.wfReturnFocus = null;
+    if (target && typeof target.focus === "function") { try { target.focus(); } catch (e) { /* ignore */ } }
+  }
+
+  function readWfJsonFile(file) {
+    if (!file) return;
+    if (typeof FileReader === "undefined") {
+      setWfMessage("当前浏览器不支持读取本地文件，请直接粘贴 JSON 文本。", "error");
+      toast("浏览器不支持读取本地文件，请粘贴 JSON");
+      return;
+    }
+    var reader = new FileReader();
+    reader.onload = function () {
+      $("wfJsonText").value = String(reader.result === undefined || reader.result === null ? "" : reader.result);
+      var nameInput = $("wfName");
+      if (nameInput && !String(nameInput.value || "").trim() && file.name) nameInput.value = file.name;
+      setWfMessage("已读取 " + (file.name || "JSON 文件") + " 到文本框，可先校验或直接上传。", "ok");
+    };
+    reader.onerror = function () {
+      var msg = "读取文件失败：" + (file.name || "未知文件");
+      setWfMessage(msg, "error");
+      toast(msg);
+    };
+    try { reader.readAsText(file); } catch (e) {
+      var errMsg = "读取文件失败：" + (e.message || e);
+      setWfMessage(errMsg, "error");
+      toast(errMsg);
+    }
+  }
+
+  function parseWfJsonText() {
+    var text = String(($("wfJsonText") && $("wfJsonText").value) || "").trim();
+    if (!text) throw new Error("请先粘贴工作流 JSON 文本或选择 JSON 文件");
+    var parsed;
+    try { parsed = JSON.parse(text); } catch (e) { throw new Error("JSON 解析失败：" + (e.message || e)); }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("工作流 JSON 顶层需为对象（节点映射）");
+    return parsed;
+  }
+
+  function validateWorkflowFromForm() {
+    if (wfIsBusy()) { toast("已有工作流操作进行中，请稍候"); return; }
+    var parsed;
+    try { parsed = parseWfJsonText(); } catch (e) {
+      setWfMessage(e.message, "error");
+      toast(e.message);
+      return;
+    }
+    state.wfValidating = true;
+    var btn = $("wfValidateBtn");
+    if (btn) btn.textContent = "校验中…";
+    syncWfFormButtons();
+    setWfMessage("正在校验工作流 JSON…", "pending");
+    apiPost("page/workflow-validate", { workflow: parsed }).then(function (data) {
+      var info = wfAnalysisInfo(data);
+      var msg = "校验完成：" + info.summary;
+      if (info.warnings.length) msg += "；警告：" + info.warnings.join("；");
+      var kind = info.invalid ? "error" : (info.warnings.length ? "warn" : "ok");
+      setWfMessage(msg, kind);
+      toast(info.invalid ? "工作流校验未通过" : "工作流校验通过");
+    }).catch(function (e) {
+      setWfMessage("校验失败：" + (e.message || e), "error");
+      toast("校验失败：" + (e.message || e));
+    }).finally(function () {
+      state.wfValidating = false;
+      if (btn) btn.textContent = "校验 JSON";
+      syncWfFormButtons();
+    });
+  }
+
+  function uploadWorkflowFromForm() {
+    if (wfIsBusy()) { toast("已有工作流操作进行中，请稍候"); return; }
+    var name = String(($("wfName") && $("wfName").value) || "").trim();
+    if (!name) {
+      setWfMessage("请填写工作流文件名（例如 my_workflow.json）。", "error");
+      toast("请填写工作流文件名");
+      return;
+    }
+    if (name.indexOf("/") >= 0 || name.indexOf("\\") >= 0 || name.indexOf("..") >= 0) {
+      setWfMessage("工作流文件名不能包含路径分隔符或 ..。", "error");
+      toast("工作流文件名不合法");
+      return;
+    }
+    var parsed;
+    try { parsed = parseWfJsonText(); } catch (e) {
+      setWfMessage(e.message, "error");
+      toast(e.message);
+      return;
+    }
+    var overwrite = !!($("wfUploadOverwrite") && $("wfUploadOverwrite").checked);
+    var currentBefore = currentWorkflowName();
+    state.wfUploading = true;
+    var btn = $("wfUploadBtn");
+    if (btn) btn.textContent = "上传中…";
+    syncWfFormButtons();
+    setWfMessage("正在上传工作流 " + name + "…", "pending");
+    apiPost("page/workflow-upload", { name: name, workflow: parsed, overwrite: overwrite }).then(function (data) {
+      var info = wfAnalysisInfo(data);
+      var savedFile = data && data.file ? data.file : name;
+      var msg = "已上传工作流：" + savedFile;
+      if (data && data.backup) msg += "（旧文件备份：" + data.backup + "）";
+      if (info.summary) msg += "；" + info.summary;
+      if (info.warnings.length) msg += "；警告：" + info.warnings.join("；");
+      setWfMessage(msg, info.invalid ? "error" : (info.warnings.length ? "warn" : "ok"));
+      toast("工作流已上传：" + savedFile);
+      $("wfName").value = "";
+      $("wfJsonText").value = "";
+      if ($("wfJsonFile")) $("wfJsonFile").value = "";
+      if ($("wfUploadOverwrite")) $("wfUploadOverwrite").checked = false;
+      var reloadDefaults = savedFile === currentBefore || name === currentBefore;
+      refreshAfterWorkflowMutation(reloadDefaults);
+    }).catch(function (e) {
+      var msg = "上传失败：" + (e.message || e);
+      setWfMessage(msg, "error");
+      toast(msg);
+    }).finally(function () {
+      state.wfUploading = false;
+      if (btn) btn.textContent = "上传工作流";
+      syncWfFormButtons();
+      if (!$("wfModal").hidden) renderWfModalList(state.workflowsData || {});
+    });
+  }
+
+  function validateWorkflowModal(wf, btn) {
+    if (!wf || !wf.file) return;
+    if (wfIsBusy()) { toast("已有工作流操作进行中，请稍候"); return; }
+    var file = wf.file;
+    var key = "validate:" + file;
+    if (!state.wfItemBusy) state.wfItemBusy = {};
+    state.wfItemBusy[key] = true;
+    renderWfModalList(state.workflowsData || {});
+    setWfMessage("正在校验工作流 " + file + "…", "pending");
+    apiPost("page/workflow-validate", { file: file }).then(function (data) {
+      var info = wfAnalysisInfo(data);
+      var msg = "校验结果（" + file + "）：" + info.summary;
+      if (info.warnings.length) msg += "；警告：" + info.warnings.join("；");
+      setWfMessage(msg, info.invalid ? "error" : (info.warnings.length ? "warn" : "ok"));
+      toast(info.invalid ? "工作流校验未通过：" + file : "工作流校验通过：" + file);
+      if (state.workflowsData && Array.isArray(state.workflowsData.items)) {
+        var a = info.analysis || {};
+        for (var i = 0; i < state.workflowsData.items.length; i++) {
+          var item = state.workflowsData.items[i];
+          if (!item || item.file !== file) continue;
+          if (a.valid === true) { item.valid = true; delete item.error; }
+          else if (a.valid === false) { item.valid = false; item.error = wfIssueText(a.error || a.message || "校验未通过"); }
+          if (a.node_count !== undefined) item.node_count = a.node_count;
+          else if (Array.isArray(a.nodes)) item.node_count = a.nodes.length;
+          if (a.stage_count !== undefined) item.stage_count = a.stage_count;
+          else if (Array.isArray(a.stages)) item.stage_count = a.stages.length;
+          break;
+        }
+      }
+      renderWorkflows(state.workflowsData || {});
+    }).catch(function (e) {
+      setWfMessage("校验失败（" + file + "）：" + (e.message || e), "error");
+      toast("校验失败：" + (e.message || e));
+    }).finally(function () {
+      delete state.wfItemBusy[key];
+      if (!$("wfModal").hidden) renderWfModalList(state.workflowsData || {});
+    });
+  }
+
+  function renameWorkflowModal(wf, btn) {
+    if (!wf || !wf.file) return;
+    if (wfIsBusy()) { toast("已有工作流操作进行中，请稍候"); return; }
+    if (typeof window.prompt !== "function") { toast("当前环境不支持输入重命名"); return; }
+    var from = wf.file;
+    var to = window.prompt("新的工作流文件名（含 .json）：", from);
+    if (to === null) return;
+    to = String(to).trim();
+    if (!to || to === from) return;
+    if (to.indexOf("/") >= 0 || to.indexOf("\\") >= 0 || to.indexOf("..") >= 0) {
+      setWfMessage("工作流文件名不能包含路径分隔符或 ..。", "error");
+      toast("工作流文件名不合法");
+      return;
+    }
+    var key = "rename:" + from;
+    var wasCurrent = workflowCurrentFile(state.workflowsData || {}) === from || !!(state.status && state.status.workflow === from);
+    if (!state.wfItemBusy) state.wfItemBusy = {};
+    state.wfItemBusy[key] = true;
+    renderWfModalList(state.workflowsData || {});
+    setWfMessage("正在重命名 " + from + " → " + to + "…", "pending");
+    apiPost("page/workflow-rename", { from: from, to: to }).then(function (data) {
+      var renamedTo = data && data.to ? data.to : to;
+      var msg = "已重命名：" + (data && data.from ? data.from : from) + " → " + renamedTo;
+      setWfMessage(msg, "ok");
+      toast(msg);
+      var reloadDefaults = wasCurrent || !!(data && data.current === true);
+      if (reloadDefaults) setCurrentWorkflowIdentity(renamedTo);
+      return refreshAfterWorkflowMutation(reloadDefaults);
+    }).catch(function (e) {
+      var msg = "重命名失败：" + (e.message || e);
+      setWfMessage(msg, "error");
+      toast(msg);
+    }).finally(function () {
+      delete state.wfItemBusy[key];
+      syncWfFormButtons();
+      if (!$("wfModal").hidden) renderWfModalList(state.workflowsData || {});
+    });
+  }
+
+  function deleteWorkflowModal(wf, btn) {
+    if (!wf || !wf.file) return;
+    if (wfIsBusy()) { toast("已有工作流操作进行中，请稍候"); return; }
+    var file = wf.file;
+    var current = workflowCurrentFile(state.workflowsData || {});
+    if ((current && file === current) || (state.status && state.status.workflow === file)) {
+      var curMsg = "当前工作流不可删除：" + file + "，请先切换到其他工作流。";
+      setWfMessage(curMsg, "warn");
+      toast("当前工作流不可删除，请先切换");
+      return;
+    }
+    if (!window.confirm("删除工作流 " + file + " ？服务端会保留一份备份。")) return;
+    var key = "delete:" + file;
+    if (!state.wfItemBusy) state.wfItemBusy = {};
+    state.wfItemBusy[key] = true;
+    renderWfModalList(state.workflowsData || {});
+    setWfMessage("正在删除工作流 " + file + "…", "pending");
+    apiPost("page/workflow-delete", { file: file }).then(function (data) {
+      var msg = "已删除工作流：" + (data && data.file ? data.file : file);
+      if (data && data.backup) msg += "（备份：" + data.backup + "）";
+      setWfMessage(msg, "ok");
+      toast(msg);
+      return refreshAfterWorkflowMutation(false);
+    }).catch(function (e) {
+      var msg = "删除失败：" + (e.message || e);
+      setWfMessage(msg, "error");
+      toast(msg);
+    }).finally(function () {
+      delete state.wfItemBusy[key];
+      syncWfFormButtons();
+      if (!$("wfModal").hidden) renderWfModalList(state.workflowsData || {});
+    });
+  }
+
+  function refreshAfterWorkflowMutation(reloadDefaults) {
+    if (reloadDefaults) {
+      state.genDefaultsWorkflow = currentWorkflowName();
+      state.generationDefaults = null;
+    }
+    return loadWorkflows({ skipDefaults: true }).catch(function () {}).then(function () {
+      var tasks = [loadStatus(), loadSize(), loadModels(), loadLoras(), loadI2iWorkflows()];
+      if (reloadDefaults) tasks.push(loadGenerationDefaults(currentWorkflowName()));
+      return Promise.all(tasks.map(function (p) {
+        return p && typeof p.then === "function" ? p.catch(function () {}) : Promise.resolve();
+      }));
+    }).then(function () {
+      if (reloadDefaults) maybeLoadGenerationDefaults();
+      else if (currentWorkflowName()) maybeLoadGenerationDefaults();
+      if (state.panel === "img2img") {
+        state.i2iLorasLoaded = false;
+        loadI2iModels();
+        loadI2iLoras();
+      }
+      if (!i2iWorkflowValue()) maybeLoadI2iDefaults();
+    });
   }
 
   /* ---------- 工作流模型选择 ---------- */
@@ -411,6 +1320,364 @@
     return selected;
   }
 
+  /* ---------- 参数覆盖（v4.0.0） ---------- */
+  var PARAM_IDS = {
+    gen: { seed: "genSeed", seedRandom: "genSeedRandom", steps: "genSteps", cfg: "genCfg", sampler: "genSampler", scheduler: "genScheduler", reset: "genParamReset", meta: "genParamMeta" },
+    i2i: { seed: "i2iSeed", seedRandom: "i2iSeedRandom", steps: "i2iSteps", cfg: "i2iCfg", sampler: "i2iSampler", scheduler: "i2iScheduler", reset: "i2iParamReset", meta: "i2iParamMeta" }
+  };
+
+  function currentWorkflowName() {
+    if (state.workflowsData && state.workflowsData.current) return String(state.workflowsData.current);
+    if (state.status && state.status.workflow) return String(state.status.workflow);
+    return "";
+  }
+
+  function setCurrentWorkflowIdentity(file) {
+    var name = file ? String(file) : "";
+    if (!state.workflowsData || typeof state.workflowsData !== "object") state.workflowsData = { current: name, items: [] };
+    state.workflowsData.current = name;
+    if (Array.isArray(state.workflowsData.items)) {
+      state.workflowsData.items.forEach(function (item) {
+        if (item && typeof item === "object") item.is_current = item.file === name;
+      });
+    }
+    if (state.status && typeof state.status === "object") state.status.workflow = name;
+  }
+
+  function i2iWorkflowValue() {
+    var sel = $("i2iWorkflow");
+    return sel && typeof sel.value === "string" ? sel.value.trim() : "";
+  }
+
+  function fillParamSelect(sel, optionsList, currentValue, enabled) {
+    if (!sel) return;
+    sel.textContent = "";
+    if (!enabled) {
+      sel.disabled = true;
+      sel.value = "";
+      return;
+    }
+    sel.disabled = false;
+    var list = Array.isArray(optionsList) ? optionsList.map(function (x) { return String(x); }) : [];
+    var cur = currentValue === undefined || currentValue === null ? "" : String(currentValue);
+    if (cur && list.indexOf(cur) < 0) list.unshift(cur);
+    list.forEach(function (name) {
+      var opt = document.createElement("option");
+      opt.value = name;
+      opt.textContent = name;
+      sel.appendChild(opt);
+    });
+    sel.value = cur;
+  }
+
+  function applyParamDefaults(prefix, data) {
+    var ids = PARAM_IDS[prefix];
+    var meta = $(ids.meta);
+    if (!data || typeof data !== "object" || (!data.params && !data.controls && !data.options)) {
+      if (meta) meta.textContent = "未读取到工作流参数默认值（沿用工作流自身设置）";
+      return false;
+    }
+    var controls = data.controls && typeof data.controls === "object" ? data.controls : {};
+    var params = data.params && typeof data.params === "object" ? data.params : {};
+    var options = data.options && typeof data.options === "object" ? data.options : {};
+    function supported(key) { return controls[key] !== false; }
+    var seedOk = supported("seed");
+    var stepsOk = supported("steps");
+    var cfgOk = supported("cfg");
+    var samplerOk = supported("sampler_name");
+    var schedOk = supported("scheduler");
+    var seedEl = $(ids.seed);
+    var stepsEl = $(ids.steps);
+    var cfgEl = $(ids.cfg);
+    seedEl.disabled = !seedOk;
+    seedEl.value = !seedOk || params.seed === null || params.seed === undefined ? "" : String(params.seed);
+    stepsEl.disabled = !stepsOk;
+    stepsEl.value = !stepsOk || params.steps === null || params.steps === undefined ? "" : String(params.steps);
+    cfgEl.disabled = !cfgOk;
+    cfgEl.value = !cfgOk || params.cfg === null || params.cfg === undefined ? "" : String(params.cfg);
+    $(ids.seedRandom).disabled = !seedOk;
+    fillParamSelect($(ids.sampler), options.sampler_names, params.sampler_name, samplerOk);
+    fillParamSelect($(ids.scheduler), options.schedulers, params.scheduler, schedOk);
+    if (meta) {
+      var wf = data.workflow || (prefix === "i2i" ? (i2iWorkflowValue() || currentWorkflowName()) : currentWorkflowName()) || "当前工作流";
+      meta.textContent = wf + " · 已应用工作流默认参数（种子留空=随机）";
+    }
+    return true;
+  }
+
+  function invalidateParamControls(prefix, message) {
+    var ids = PARAM_IDS[prefix];
+    ["seed", "steps", "cfg"].forEach(function (key) {
+      var el = $(ids[key]);
+      if (!el) return;
+      el.value = "";
+      el.disabled = true;
+    });
+    ["sampler", "scheduler"].forEach(function (key) {
+      var sel = $(ids[key]);
+      if (!sel) return;
+      sel.textContent = "";
+      sel.value = "";
+      sel.disabled = true;
+    });
+    if ($(ids.seedRandom)) $(ids.seedRandom).disabled = true;
+    if ($(ids.meta)) $(ids.meta).textContent = message;
+  }
+
+  function loadGenerationDefaults(workflow) {
+    var seq = ++state.genDefaultsSeq;
+    var wf = typeof workflow === "string" ? workflow : currentWorkflowName();
+    state.genDefaultsWorkflow = wf;
+    state.genDefaultsInFlight = wf;
+    if ($("genParamMeta")) $("genParamMeta").textContent = "读取当前工作流默认参数…";
+    var params = wf ? { workflow: wf } : {};
+    return apiGet("page/generation-defaults", params).then(function (data) {
+      if (seq !== state.genDefaultsSeq) return null;
+      state.genDefaultsInFlight = "";
+      state.generationDefaults = data || {};
+      applyParamDefaults("gen", data);
+      return data;
+    }).catch(function (e) {
+      if (seq !== state.genDefaultsSeq) return null;
+      state.genDefaultsInFlight = "";
+      state.generationDefaults = null;
+      invalidateParamControls("gen", "参数默认值读取失败：" + (e.message || e));
+      return null;
+    });
+  }
+
+  function maybeLoadGenerationDefaults() {
+    var wf = currentWorkflowName();
+    if (!wf) return;
+    if (state.genDefaultsInFlight === wf && wf === state.genDefaultsWorkflow) return;
+    if (wf !== state.genDefaultsWorkflow || !state.generationDefaults) loadGenerationDefaults(wf);
+  }
+
+  function loadI2iDefaults(workflow) {
+    var seq = ++state.i2iDefaultsSeq;
+    var wf = typeof workflow === "string" ? workflow : i2iWorkflowValue();
+    state.i2iDefaultsWorkflow = wf;
+    state.i2iDefaultsInFlight = wf;
+    if ($("i2iParamMeta")) $("i2iParamMeta").textContent = "读取所选工作流默认参数…";
+    var params = wf ? { workflow: wf } : {};
+    return apiGet("page/generation-defaults", params).then(function (data) {
+      if (seq !== state.i2iDefaultsSeq) return null;
+      if (wf !== state.i2iDefaultsWorkflow) return null;
+      state.i2iDefaultsInFlight = "";
+      state.i2iDefaults = data || {};
+      applyParamDefaults("i2i", data);
+      return data;
+    }).catch(function (e) {
+      if (seq !== state.i2iDefaultsSeq) return null;
+      state.i2iDefaultsInFlight = "";
+      state.i2iDefaults = null;
+      invalidateParamControls("i2i", "参数默认值读取失败：" + (e.message || e));
+      return null;
+    });
+  }
+
+  function maybeLoadI2iDefaults() {
+    var wf = i2iWorkflowValue();
+    if (state.i2iDefaultsInFlight === wf && wf === state.i2iDefaultsWorkflow) return;
+    if (wf !== state.i2iDefaultsWorkflow || !state.i2iDefaults) loadI2iDefaults(wf);
+  }
+
+  function collectGenerationParams(prefix) {
+    var ids = PARAM_IDS[prefix];
+    var out = {};
+    var seedEl = $(ids.seed);
+    if (seedEl && !seedEl.disabled) {
+      var rawSeed = String(seedEl.value == null ? "" : seedEl.value).trim();
+      if (rawSeed === "") {
+        out.seed = null;
+      } else {
+        if (!/^\d+$/.test(rawSeed)) throw new Error("种子需为 0 或正整数（留空表示随机）");
+        var seed = Number(rawSeed);
+        if (!Number.isFinite(seed) || seed < 0 || seed > 9007199254740991) throw new Error("种子超出可用范围（0..9007199254740991）");
+        out.seed = seed;
+      }
+    }
+    var stepsEl = $(ids.steps);
+    if (stepsEl && !stepsEl.disabled) {
+      var rawSteps = String(stepsEl.value == null ? "" : stepsEl.value).trim();
+      if (rawSteps !== "") {
+        if (!/^\d+$/.test(rawSteps)) throw new Error("步数需为整数");
+        var steps = Number(rawSteps);
+        if (steps < 1 || steps > 200) throw new Error("步数需在 1..200 之间");
+        out.steps = steps;
+      }
+    }
+    var cfgEl = $(ids.cfg);
+    if (cfgEl && !cfgEl.disabled) {
+      var rawCfg = String(cfgEl.value == null ? "" : cfgEl.value).trim();
+      if (rawCfg !== "") {
+        var cfg = Number(rawCfg);
+        if (!Number.isFinite(cfg) || cfg < 0 || cfg > 50) throw new Error("CFG 需为 0..50 之间的数字");
+        out.cfg = cfg;
+      }
+    }
+    var samplerEl = $(ids.sampler);
+    if (samplerEl && !samplerEl.disabled) {
+      var sampler = String(samplerEl.value == null ? "" : samplerEl.value).trim();
+      if (sampler) out.sampler_name = sampler;
+    }
+    var schedEl = $(ids.scheduler);
+    if (schedEl && !schedEl.disabled) {
+      var scheduler = String(schedEl.value == null ? "" : schedEl.value).trim();
+      if (scheduler) out.scheduler = scheduler;
+    }
+    return out;
+  }
+
+  function randomSeedFor(prefix) {
+    var ids = PARAM_IDS[prefix];
+    var seedEl = $(ids.seed);
+    if (!seedEl) return;
+    if (seedEl.disabled) {
+      toast("当前工作流不支持覆盖种子参数");
+      return;
+    }
+    seedEl.value = "";
+    toast("种子已留空：每次生成随机");
+    try { if (seedEl.focus) seedEl.focus(); } catch (e) { /* ignore */ }
+  }
+
+  function resetParamsFor(prefix) {
+    var data = prefix === "gen" ? state.generationDefaults : state.i2iDefaults;
+    if (!data) {
+      toast("工作流默认参数尚未加载，请稍后重试");
+      return;
+    }
+    if (applyParamDefaults(prefix, data)) toast("已恢复工作流默认参数");
+  }
+
+  /* ---------- 预检（v4.0.0） ---------- */
+  function formatPreflightItem(item) {
+    if (item === null || item === undefined) return "";
+    if (typeof item === "string") return item;
+    if (typeof item === "number" || typeof item === "boolean") return String(item);
+    if (typeof item === "object") {
+      if (item.message) return String(item.message);
+      if (item.error) return String(item.error);
+      if (item.class_type || item.node_id !== undefined) {
+        return "节点 " + (item.node_id !== undefined ? item.node_id : "?") + (item.class_type ? "（" + item.class_type + "）" : "") + "：" + (item.detail || item.reason || "错误");
+      }
+      try { return JSON.stringify(item); } catch (e) { return String(item); }
+    }
+    return String(item);
+  }
+
+  function pushUniqueText(list, text) {
+    var s = String(text || "").trim();
+    if (s && list.indexOf(s) < 0) list.push(s);
+  }
+
+  function collectNodeErrorTexts(nodeErrors) {
+    var out = [];
+    if (!nodeErrors) return out;
+    if (Array.isArray(nodeErrors)) {
+      nodeErrors.forEach(function (x) { pushUniqueText(out, formatPreflightItem(x)); });
+      return out;
+    }
+    if (typeof nodeErrors === "object") {
+      Object.keys(nodeErrors).forEach(function (nodeId) {
+        var v = nodeErrors[nodeId];
+        if (v === null || v === undefined) return;
+        if (Array.isArray(v)) {
+          v.forEach(function (m) { pushUniqueText(out, "节点 " + nodeId + "：" + formatPreflightItem(m)); });
+        } else if (Array.isArray(v.errors)) {
+          v.errors.forEach(function (m) { pushUniqueText(out, "节点 " + nodeId + (v.class_type ? "（" + v.class_type + "）" : "") + "：" + formatPreflightItem(m)); });
+        } else {
+          pushUniqueText(out, "节点 " + nodeId + (v.class_type ? "（" + v.class_type + "）" : "") + "：" + formatPreflightItem(v));
+        }
+      });
+    }
+    return out;
+  }
+
+  function buildPreflightGate(data) {
+    var gate = { supported: isPreflightData(data), blocking: false, errors: [], warnings: [], message: "" };
+    if (!gate.supported) return gate;
+    var d = data || {};
+    var hardErrors = [];
+    var softWarnings = [];
+    if (Array.isArray(d.errors)) d.errors.forEach(function (x) { pushUniqueText(hardErrors, formatPreflightItem(x)); });
+    if (Array.isArray(d.warnings)) d.warnings.forEach(function (x) { pushUniqueText(softWarnings, formatPreflightItem(x)); });
+    var extra = [];
+    if (Array.isArray(d.missing_nodes)) d.missing_nodes.forEach(function (x) { pushUniqueText(extra, "缺失节点：" + formatPreflightItem(x)); });
+    if (Array.isArray(d.missing_models)) d.missing_models.forEach(function (x) { pushUniqueText(extra, "缺失模型：" + formatPreflightItem(x)); });
+    collectNodeErrorTexts(d.node_errors).forEach(function (x) { pushUniqueText(extra, x); });
+    var blocking = d.blocking === true || d.ok === false || hardErrors.length > 0;
+    if (blocking) {
+      extra.forEach(function (x) { pushUniqueText(hardErrors, x); });
+      if (!hardErrors.length) pushUniqueText(hardErrors, String(d.message || d.error || "预检未通过"));
+    } else {
+      extra.forEach(function (x) { pushUniqueText(softWarnings, x); });
+    }
+    gate.blocking = blocking;
+    gate.errors = hardErrors;
+    gate.warnings = softWarnings;
+    gate.message = hardErrors[0] || softWarnings[0] || (blocking ? "预检未通过" : "");
+    return gate;
+  }
+
+  function makePreflightList(items, className) {
+    var ul = document.createElement("ul");
+    ul.className = className;
+    items.forEach(function (text) {
+      var li = document.createElement("li");
+      li.textContent = text;
+      ul.appendChild(li);
+    });
+    return ul;
+  }
+
+  function renderPreflight(data, label) {
+    var box = $("preflightBox");
+    var gate = buildPreflightGate(data);
+    if (!box) return gate;
+    box.textContent = "";
+    if (!gate.supported) {
+      box.hidden = true;
+      box.className = "preflight-box";
+      return gate;
+    }
+    box.hidden = false;
+    box.className = "preflight-box " + (gate.blocking ? "state-error" : (gate.warnings.length ? "state-warn" : "state-ok"));
+    var title = document.createElement("div");
+    title.className = "preflight-title";
+    title.textContent = (label ? label + " · " : "") + (gate.blocking ? "预检未通过，未提交" : (gate.warnings.length ? "预检通过（有警告）" : "预检通过"));
+    box.appendChild(title);
+    if (gate.errors.length) box.appendChild(makePreflightList(gate.errors, "preflight-list preflight-errors"));
+    if (gate.warnings.length) box.appendChild(makePreflightList(gate.warnings, "preflight-list preflight-warnings"));
+    return gate;
+  }
+
+  function resetPreflightBox() {
+    var box = $("preflightBox");
+    if (box) {
+      box.hidden = true;
+      box.textContent = "";
+      box.className = "preflight-box";
+    }
+  }
+
+  function buildTxt2imgPreflight(prompt, loras, params) {
+    var body = { prompt: prompt, loras: loras, params: params, img2img: false };
+    var wf = currentWorkflowName();
+    if (wf) body.workflow = wf;
+    return body;
+  }
+
+  function buildI2iPreflight(payload) {
+    var body = { prompt: payload.prompt, loras: payload.loras, params: payload.params, img2img: true };
+    if (payload.workflow) body.workflow = payload.workflow;
+    if (payload.denoise !== undefined) body.denoise = payload.denoise;
+    if (payload.width !== undefined) body.width = payload.width;
+    if (payload.height !== undefined) body.height = payload.height;
+    return body;
+  }
+
   function renderGenerationResult(result) {
     var box = $("generationResult");
     box.textContent = "";
@@ -444,8 +1711,12 @@
     state.generationPollCount += 1;
     if (state.generationPollCount > 900) {
       state.generationBusy = false;
+      state.generationTaskId = null;
+      state.generationCancelPending = false;
       $("generateBtn").disabled = false;
+      syncCancelButton("generateCancel", false, false);
       renderGenerationResult({ status: "failed", message: "状态轮询已达 18 分钟上限；请先确认 ComfyUI 队列，再提交新任务。" });
+      stopQueuePollIfIdle();
       return;
     }
     apiGet("page/generation-status", { task_id: taskId }).then(function (result) {
@@ -460,7 +1731,8 @@
         $("generateBtn").disabled = false;
         syncCancelButton("generateCancel", false, false);
         loadStatus();
-        loadHistory();
+        loadHistory().catch(function () { /* 历史刷新失败不影响生成结果 */ });
+        stopQueuePollIfIdle();
       }
     }).catch(function (e) {
       state.generationPollErrors += 1;
@@ -469,8 +1741,12 @@
         return;
       }
       state.generationBusy = false;
+      state.generationCancelPending = false;
+      state.generationTaskId = null;
       $("generateBtn").disabled = false;
+      syncCancelButton("generateCancel", false, false);
       renderGenerationResult({ status: "failed", message: (e.message || "读取生成状态失败") + "；本次任务状态未知，请先检查 ComfyUI 队列。" });
+      stopQueuePollIfIdle();
     });
   }
 
@@ -486,23 +1762,57 @@
     if (loras.some(function (item) { return !Number.isFinite(item.strength) || !Number.isFinite(item.clip_strength) || item.strength < state.loraStrengthMin || item.strength > state.loraStrengthMax || item.clip_strength < state.loraStrengthMin || item.clip_strength > state.loraStrengthMax; })) {
       toast("LoRA 权重必须是有效数字，范围 " + state.loraStrengthMin + ".." + state.loraStrengthMax); return;
     }
+    var params;
+    try {
+      params = collectGenerationParams("gen");
+    } catch (e) {
+      toast("参数无效：" + (e.message || e));
+      return;
+    }
+    var payload = { prompt: prompt, loras: loras, params: params };
+    var preBody = buildTxt2imgPreflight(prompt, loras, params);
+    var btn = $("generateBtn");
     state.submitting = true;
-    $("generateBtn").disabled = true;
-    $("generateBtn").textContent = "提交中…";
-    syncCancelButton("generateCancel", true, false);
-    apiPost("page/generate", { prompt: prompt, loras: loras }).then(function (result) {
+    state.generationCancelPending = false;
+    btn.disabled = true;
+    btn.textContent = "预检中…";
+    syncCancelButton("generateCancel", false, false);
+    ensureQueuePoll();
+    apiPost("page/preflight", preBody).then(function (pre) {
+      var gate = renderPreflight(pre, "文生图预检");
+      if (gate.blocking) {
+        var err = new Error(gate.message || "预检未通过，请根据提示修正后再提交。");
+        err.preflightBlocked = true;
+        throw err;
+      }
+      btn.textContent = "提交中…";
+      syncCancelButton("generateCancel", true, false);
+      return apiPost("page/generate", payload);
+    }, function (e) {
+      var pe = new Error("预检请求失败：" + (e.message || e));
+      pe.preflightBlocked = true;
+      throw pe;
+    }).then(function (result) {
+      if (!result || !result.task_id) throw new Error((result && result.message) || "服务端未返回任务 ID");
       state.generationTaskId = result.task_id;
       state.generationPollCount = 0;
       state.generationPollErrors = 0;
+      state.generationCancelPending = false;
       state.generationBusy = true;
+      syncCancelButton("generateCancel", true, false);
       renderGenerationResult(result);
+      ensureQueuePoll();
       pollGeneration(result.task_id);
     }).catch(function (e) {
       renderGenerationResult({ status: "failed", message: e.message || "提交失败" });
-      $("generateBtn").disabled = false;
+      toast(e.message || "提交失败");
+      state.generationTaskId = null;
+      state.generationCancelPending = false;
+      if (!state.generationBusy) stopQueuePollIfIdle();
     }).finally(function () {
       state.submitting = false;
-      $("generateBtn").textContent = "生成图片";
+      btn.textContent = "生成图片";
+      btn.disabled = state.generationBusy;
       syncCancelButton("generateCancel", state.generationBusy, state.generationCancelPending);
     });
   }
@@ -518,6 +1828,7 @@
       row.querySelector(".lora-clip-range").value = row.querySelector(".lora-clip").value;
       row.querySelectorAll(".lora-trigger").forEach(function (check) { check.checked = false; });
     });
+    if (state.generationDefaults) applyParamDefaults("gen", state.generationDefaults);
   }
 
   /* ---------- 出图尺寸编辑 ---------- */
@@ -601,50 +1912,565 @@
     });
   }
 
-  /* ---------- 历史 ---------- */
-  function loadHistory(targetFile) {
-    $("historyGrid").innerHTML = '<div class="empty">加载中…</div>';
-    return apiGet("page/history", { limit: 600 }).then(function (data) {
-      state.history = (data && data.items) || [];
-      state.total = (data && data.total) || state.history.length;
-      state.shown = 0;
-      $("historyGrid").innerHTML = "";
-      $("historyMeta").textContent = "共 " + state.total + " 张";
-      if (!state.history.length) {
-        $("historyGrid").innerHTML = '<div class="empty">暂无出图记录</div>';
-        return;
+  /* ---------- 历史（v4.0.0 筛选 / 收藏 / 批量 / 导出） ---------- */
+  function valueOfField(el, fallback) {
+    if (!el) return fallback;
+    return el.value === undefined || el.value === null ? fallback : String(el.value);
+  }
+
+  function historyParams(offset, limit) {
+    var params = { limit: limit || PAGE_SIZE, offset: offset || 0 };
+    var sort = valueOfField($("histSort"), "newest");
+    params.sort = sort === "oldest" ? "oldest" : "newest";
+    var q = valueOfField($("histQ"), "").trim();
+    if (q) params.q = q;
+    var wf = valueOfField($("histWorkflow"), "").trim();
+    if (wf) params.workflow = wf;
+    var model = valueOfField($("histModel"), "").trim();
+    if (model) params.model = model;
+    var source = valueOfField($("histSource"), "").trim();
+    if (source) params.source = source;
+    if ($("histFav") && $("histFav").checked) params.favorite = 1;
+    return params;
+  }
+
+  function facetValue(item) {
+    if (item === null || item === undefined) return "";
+    if (typeof item === "string" || typeof item === "number") return String(item);
+    if (typeof item === "object") {
+      if (item.value !== undefined && item.value !== null) return String(item.value);
+      if (item.name !== undefined && item.name !== null) return String(item.name);
+      if (item.label !== undefined && item.label !== null) return String(item.label);
+      if (item.file !== undefined && item.file !== null) return String(item.file);
+    }
+    return "";
+  }
+
+  var HISTORY_COMBO_DEFS = [
+    { inputId: "histWorkflow", menuId: "histWorkflowMenu", toggleId: "histWorkflowToggle", key: "workflows" },
+    { inputId: "histModel", menuId: "histModelMenu", toggleId: "histModelToggle", key: "models" },
+    { inputId: "histSource", menuId: "histSourceMenu", toggleId: "histSourceToggle", key: "sources" }
+  ];
+  var historyCombos = {};
+  var historyCombosDocBound = false;
+
+  function getHistoryComboState(def) {
+    var combo = historyCombos[def.inputId];
+    if (!combo) {
+      combo = {
+        def: def,
+        input: null,
+        menu: null,
+        toggle: null,
+        values: [],
+        shown: [],
+        open: false,
+        query: null,
+        activeIndex: -1,
+        typed: false,
+        ignoreNextChange: false,
+        bound: false
+      };
+      historyCombos[def.inputId] = combo;
+    }
+    if (!combo.input) combo.input = $(def.inputId);
+    if (!combo.menu) combo.menu = $(def.menuId);
+    if (!combo.toggle) combo.toggle = $(def.toggleId);
+    return combo;
+  }
+
+  function historyComboField(combo) {
+    var node = combo && combo.input;
+    var fallback = node && node.parentNode ? node.parentNode : null;
+    while (node && node.parentNode) {
+      node = node.parentNode;
+      if (node.classList && typeof node.classList.contains === "function" && node.classList.contains("hist-field")) return node;
+    }
+    return fallback;
+  }
+
+  function historyComboContains(combo, node) {
+    if (!combo || !node) return false;
+    if (node === combo.input || node === combo.menu || node === combo.toggle) return true;
+    var field = historyComboField(combo);
+    if (!field) return false;
+    if (field === node) return true;
+    if (typeof field.contains === "function") return field.contains(node);
+    while (node) {
+      if (node === field) return true;
+      node = node.parentNode;
+    }
+    return false;
+  }
+
+  function updateHistoryComboAria(combo) {
+    if (combo.input) {
+      combo.input.setAttribute("aria-expanded", combo.open ? "true" : "false");
+      if (combo.open && combo.activeIndex >= 0 && combo.shown[combo.activeIndex] !== undefined) {
+        combo.input.setAttribute("aria-activedescendant", combo.def.menuId + "-option-" + combo.activeIndex);
+      } else {
+        combo.input.removeAttribute("aria-activedescendant");
       }
-      renderMore();
-      if (targetFile) {
-        var targetIndex = state.history.findIndex(function (item) { return item.file === targetFile; });
-        if (targetIndex < 0) {
-          toast("已生成，但该图片未出现在当前历史列表中");
-          return;
-        }
-        while (state.shown <= targetIndex && state.shown < state.history.length) renderMore();
-        var cells = $("historyGrid").querySelectorAll(".h-cell");
-        for (var i = 0; i < cells.length; i++) {
-          if (cells[i].dataset.file === targetFile) {
-            cells[i].scrollIntoView({ behavior: "smooth", block: "center" });
-            openDrawer(state.history[targetIndex]);
+    }
+    if (combo.toggle) combo.toggle.setAttribute("aria-expanded", combo.open ? "true" : "false");
+  }
+
+  function renderHistoryCombo(combo) {
+    var menu = combo.menu;
+    var q = combo.query === null || combo.query === undefined ? "" : String(combo.query).trim().toLowerCase();
+    var shown = [];
+    (combo.values || []).forEach(function (val) {
+      if (q && String(val).toLowerCase().indexOf(q) === -1) return;
+      shown.push(val);
+    });
+    combo.shown = shown;
+    if (combo.activeIndex >= shown.length) combo.activeIndex = shown.length ? shown.length - 1 : -1;
+    var current = combo.input ? String(combo.input.value || "").trim() : "";
+    if (menu) {
+      menu.textContent = "";
+      menu.hidden = !combo.open;
+      shown.forEach(function (val, idx) {
+        var opt = document.createElement("button");
+        opt.type = "button";
+        opt.className = "hist-combo-option" + (idx === combo.activeIndex ? " is-active" : "");
+        opt.id = combo.def.menuId + "-option-" + idx;
+        opt.tabIndex = -1;
+        opt.setAttribute("role", "option");
+        opt.setAttribute("data-value", val);
+        opt.setAttribute("aria-selected", val === current ? "true" : "false");
+        opt.textContent = val;
+        menu.appendChild(opt);
+      });
+      if (!shown.length) {
+        var empty = document.createElement("div");
+        empty.className = "hist-combo-empty";
+        empty.textContent = q ? "无匹配选项" : "暂无可选项";
+        menu.appendChild(empty);
+      }
+    }
+    updateHistoryComboAria(combo);
+  }
+
+  function closeHistoryCombo(combo) {
+    if (!combo) return;
+    combo.open = false;
+    combo.activeIndex = -1;
+    if (combo.menu) combo.menu.hidden = true;
+    updateHistoryComboAria(combo);
+  }
+
+  function closeHistoryCombosExcept(except) {
+    Object.keys(historyCombos).forEach(function (id) {
+      var combo = historyCombos[id];
+      if (combo && combo !== except && combo.open) closeHistoryCombo(combo);
+    });
+  }
+
+  function openHistoryCombo(combo, mode) {
+    if (!combo || !combo.input || !combo.menu) return;
+    if (mode === "all") {
+      combo.query = null;
+      combo.typed = false;
+      combo.activeIndex = -1;
+    } else if (mode === "filter") {
+      combo.query = String(combo.input.value || "");
+      combo.typed = true;
+      combo.activeIndex = -1;
+    } else if (mode === "keep") {
+      combo.activeIndex = -1;
+    }
+    closeHistoryCombosExcept(combo);
+    combo.open = true;
+    combo.menu.hidden = false;
+    renderHistoryCombo(combo);
+  }
+
+  function moveHistoryComboActive(combo, delta) {
+    var count = combo.shown.length;
+    if (!count) {
+      combo.activeIndex = -1;
+      renderHistoryCombo(combo);
+      return;
+    }
+    var idx = combo.activeIndex;
+    if (idx < 0) idx = delta > 0 ? 0 : count - 1;
+    else idx = (idx + delta + count) % count;
+    combo.activeIndex = idx;
+    renderHistoryCombo(combo);
+    var opt = combo.menu && combo.menu.children ? combo.menu.children[idx] : null;
+    if (opt && typeof opt.scrollIntoView === "function") {
+      try { opt.scrollIntoView({ block: "nearest" }); } catch (e) { /* ignore */ }
+    }
+  }
+
+  function commitHistoryFilterNow() {
+    if (state.filterDebounceTimer) {
+      window.clearTimeout(state.filterDebounceTimer);
+      state.filterDebounceTimer = null;
+    }
+    reloadHistoryFromFilters();
+  }
+
+  function selectHistoryComboValue(combo, value) {
+    if (!combo || !combo.input) return;
+    combo.input.value = value;
+    combo.query = null;
+    combo.typed = false;
+    combo.activeIndex = -1;
+    combo.ignoreNextChange = true;
+    closeHistoryCombo(combo);
+    commitHistoryFilterNow();
+  }
+
+  function historyComboOptionFromEvent(e) {
+    var node = e && e.target;
+    while (node) {
+      if (node.classList && typeof node.classList.contains === "function" && node.classList.contains("hist-combo-option")) return node;
+      node = node.parentNode;
+    }
+    return null;
+  }
+
+  function historyComboOptionValue(opt) {
+    if (!opt) return "";
+    if (typeof opt.getAttribute === "function") {
+      var attr = opt.getAttribute("data-value");
+      if (attr !== null && attr !== undefined) return attr;
+    }
+    return opt.dataset && opt.dataset.value !== undefined ? opt.dataset.value : "";
+  }
+
+  function bindHistoryCombos() {
+    HISTORY_COMBO_DEFS.forEach(function (def) {
+      var combo = getHistoryComboState(def);
+      if (!combo || combo.bound) return;
+      combo.bound = true;
+      combo.open = false;
+      combo.activeIndex = -1;
+      if (combo.menu) combo.menu.hidden = true;
+      var input = combo.input;
+      var menu = combo.menu;
+      var toggle = combo.toggle;
+      if (input) {
+        input.setAttribute("role", "combobox");
+        input.setAttribute("aria-autocomplete", "list");
+        input.setAttribute("aria-haspopup", "listbox");
+        input.setAttribute("aria-controls", def.menuId);
+        input.addEventListener("focus", function () {
+          combo.ignoreNextChange = false;
+          openHistoryCombo(combo, "all");
+        });
+        input.addEventListener("click", function () {
+          if (combo.typed) {
+            if (!combo.open) openHistoryCombo(combo, "keep");
+          } else {
+            openHistoryCombo(combo, "all");
+          }
+        });
+        input.addEventListener("input", function () {
+          combo.typed = true;
+          combo.ignoreNextChange = false;
+          combo.query = String(input.value || "");
+          combo.activeIndex = -1;
+          if (!combo.open) openHistoryCombo(combo, "keep");
+          else renderHistoryCombo(combo);
+        });
+        input.addEventListener("keydown", function (e) {
+          var key = e && e.key;
+          var code = e && e.keyCode;
+          if (key === "ArrowDown" || code === 40) {
+            if (e && typeof e.preventDefault === "function") e.preventDefault();
+            if (!combo.open) openHistoryCombo(combo, combo.typed ? "keep" : "all");
+            moveHistoryComboActive(combo, 1);
             return;
           }
-        }
-        toast("历史已刷新，但未找到对应图片卡片");
+          if (key === "ArrowUp" || code === 38) {
+            if (e && typeof e.preventDefault === "function") e.preventDefault();
+            if (!combo.open) openHistoryCombo(combo, combo.typed ? "keep" : "all");
+            moveHistoryComboActive(combo, -1);
+            return;
+          }
+          if (key === "Enter" || code === 13) {
+            if (!combo.open) return;
+            if (e && typeof e.preventDefault === "function") e.preventDefault();
+            if (combo.activeIndex >= 0 && combo.activeIndex < combo.shown.length) {
+              selectHistoryComboValue(combo, combo.shown[combo.activeIndex]);
+            } else {
+              closeHistoryCombo(combo);
+            }
+            return;
+          }
+          if (key === "Escape" || key === "Esc" || code === 27) {
+            if (combo.open) {
+              if (e && typeof e.preventDefault === "function") e.preventDefault();
+              closeHistoryCombo(combo);
+            }
+          }
+        });
+        input.addEventListener("blur", function (e) {
+          var next = e && e.relatedTarget;
+          if (next && historyComboContains(combo, next)) return;
+          closeHistoryCombo(combo);
+        });
       }
+      if (toggle) {
+        toggle.addEventListener("click", function () {
+          if (combo.open) {
+            closeHistoryCombo(combo);
+            return;
+          }
+          if (input && typeof input.focus === "function") input.focus();
+          openHistoryCombo(combo, "all");
+        });
+      }
+      if (menu) {
+        menu.addEventListener("mousedown", function (e) {
+          if (e && typeof e.preventDefault === "function") e.preventDefault();
+        });
+        menu.addEventListener("click", function (e) {
+          var opt = historyComboOptionFromEvent(e);
+          if (!opt) return;
+          selectHistoryComboValue(combo, historyComboOptionValue(opt));
+        });
+      }
+    });
+    if (!historyCombosDocBound && document && typeof document.addEventListener === "function") {
+      historyCombosDocBound = true;
+      document.addEventListener("click", function (e) {
+        Object.keys(historyCombos).forEach(function (id) {
+          var combo = historyCombos[id];
+          if (combo && combo.open && !historyComboContains(combo, e && e.target)) closeHistoryCombo(combo);
+        });
+      });
+    }
+  }
+
+  function populateHistoryFacets(facets) {
+    HISTORY_COMBO_DEFS.forEach(function (def) {
+      var combo = getHistoryComboState(def);
+      var f = facets && typeof facets === "object" && Array.isArray(facets[def.key]) ? facets[def.key] : [];
+      var values = [];
+      var seen = {};
+      f.forEach(function (item) {
+        var val = facetValue(item).trim();
+        if (!val || seen[val]) return;
+        seen[val] = true;
+        values.push(val);
+      });
+      combo.values = values;
+      renderHistoryCombo(combo);
+    });
+  }
+
+  function resetHistoryCombos() {
+    Object.keys(historyCombos).forEach(function (id) {
+      var combo = historyCombos[id];
+      if (!combo) return;
+      combo.query = null;
+      combo.typed = false;
+      combo.activeIndex = -1;
+      combo.ignoreNextChange = false;
+      closeHistoryCombo(combo);
+      renderHistoryCombo(combo);
+    });
+  }
+
+  function selectedHistoryFiles() {
+    var out = [];
+    Object.keys(state.histSelected || {}).forEach(function (file) {
+      if (state.histSelected[file]) out.push(file);
+    });
+    return out;
+  }
+
+  function updateHistorySelectionUI() {
+    var files = selectedHistoryFiles();
+    var selMeta = $("histSelMeta");
+    if (selMeta) selMeta.textContent = files.length ? "已选 " + files.length + " 项" : "未选择";
+    var delBtn = $("histBatchDelete");
+    if (delBtn) delBtn.disabled = files.length === 0 || state.histBatchDeleting;
+    var expBtn = $("histExport");
+    if (expBtn) expBtn.disabled = state.histExporting || (files.length === 0 && state.history.length === 0);
+  }
+
+  function appendHistoryCells(items) {
+    var grid = $("historyGrid");
+    (items || []).forEach(function (item) { grid.appendChild(historyCell(item)); });
+  }
+
+  function removeNode(node) {
+    if (!node) return;
+    if (typeof node.remove === "function") node.remove();
+    else if (node.parentNode && typeof node.parentNode.removeChild === "function") node.parentNode.removeChild(node);
+  }
+
+  function findHistoryTarget(targetFile, seq) {
+    return new Promise(function (resolve) {
+      function searchLoaded() {
+        if (seq !== state.histSeq) { resolve(false); return; }
+        var idx = -1;
+        for (var i = 0; i < state.history.length; i++) {
+          if (state.history[i].file === targetFile) { idx = i; break; }
+        }
+        if (idx >= 0) {
+          var cells = $("historyGrid").querySelectorAll(".h-cell");
+          var cell = null;
+          for (var j = 0; j < cells.length; j++) {
+            if (cells[j].dataset.file === targetFile) { cell = cells[j]; break; }
+          }
+          if (cell && typeof cell.scrollIntoView === "function") {
+            try { cell.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) { /* ignore */ }
+          }
+          openDrawer(state.history[idx]);
+          resolve(true);
+          return;
+        }
+        if (state.shown >= state.total || state.history.length >= 2000) {
+          toast("已生成，但该图片未出现在当前历史筛选结果中");
+          resolve(false);
+          return;
+        }
+        apiGet("page/history", historyParams(state.history.length, PAGE_SIZE)).then(function (data) {
+          if (seq !== state.histSeq) { resolve(false); return; }
+          var more = data && Array.isArray(data.items) ? data.items : [];
+          if (more.length) {
+            state.history = state.history.concat(more);
+            appendHistoryCells(more);
+            state.shown = state.history.length;
+          }
+          var total = Number(data && data.total);
+          if (Number.isFinite(total)) state.total = total;
+          populateHistoryFacets(data && data.facets);
+          $("historyMeta").textContent = "共 " + state.total + " 张";
+          $("moreBtn").hidden = state.shown >= state.total || !more.length;
+          if (!more.length) {
+            toast("已生成，但该图片未出现在当前历史筛选结果中");
+            resolve(false);
+            return;
+          }
+          searchLoaded();
+        }).catch(function (e) {
+          toast("查找历史详情失败：" + (e.message || e));
+          resolve(false);
+        });
+      }
+      searchLoaded();
+    });
+  }
+
+  function loadHistory(targetFile) {
+    var seq = ++state.histSeq;
+    state.histLoading = true;
+    state.histMoreLoading = false;
+    state.histSelected = {};
+    var grid = $("historyGrid");
+    grid.innerHTML = '<div class="empty">加载中…</div>';
+    $("moreBtn").hidden = true;
+    return apiGet("page/history", historyParams(0, PAGE_SIZE)).then(function (data) {
+      if (seq !== state.histSeq) return null;
+      state.history = data && Array.isArray(data.items) ? data.items : [];
+      var total = Number(data && data.total);
+      state.total = Number.isFinite(total) ? total : state.history.length;
+      state.shown = state.history.length;
+      populateHistoryFacets(data && data.facets);
+      grid.textContent = "";
+      $("historyMeta").textContent = "共 " + state.total + " 张";
+      if (!state.history.length) {
+        grid.innerHTML = '<div class="empty">暂无出图记录</div>';
+        updateHistorySelectionUI();
+        $("moreBtn").hidden = true;
+        state.histLoading = false;
+        return data;
+      }
+      appendHistoryCells(state.history);
+      updateHistorySelectionUI();
+      $("moreBtn").hidden = state.shown >= state.total;
+      if (targetFile) {
+        return findHistoryTarget(targetFile, seq).then(function (found) {
+          state.histLoading = false;
+          return found;
+        }, function (e) {
+          state.histLoading = false;
+          throw e;
+        });
+      }
+      state.histLoading = false;
+      return data;
     }).catch(function (e) {
-      $("historyGrid").innerHTML = '<div class="empty">加载失败：' + escapeHtml(e.message || e) + "</div>";
+      if (seq === state.histSeq) {
+        state.histLoading = false;
+        state.histMoreLoading = false;
+        state.history = [];
+        state.total = 0;
+        state.shown = 0;
+        state.histSelected = {};
+        if ($("historyMeta")) $("historyMeta").textContent = "加载失败";
+        if ($("moreBtn")) $("moreBtn").hidden = true;
+        grid.innerHTML = '<div class="empty">加载失败：' + escapeHtml(e.message || e) + "</div>";
+        updateHistorySelectionUI();
+      }
       throw e;
     });
   }
 
-  function renderMore() {
-    var grid = $("historyGrid");
-    var slice = state.history.slice(state.shown, state.shown + PAGE_SIZE);
-    slice.forEach(function (item) { grid.appendChild(historyCell(item)); });
-    state.shown += slice.length;
+  function loadMoreHistory() {
+    if (state.histLoading || state.histMoreLoading) return;
+    if (state.shown >= state.total || state.history.length >= 2000) {
+      $("moreBtn").hidden = true;
+      return;
+    }
+    var seq = state.histSeq;
+    state.histMoreLoading = true;
     var btn = $("moreBtn");
-    btn.hidden = state.shown >= state.history.length;
+    btn.disabled = true;
+    return apiGet("page/history", historyParams(state.history.length, PAGE_SIZE)).then(function (data) {
+      if (seq !== state.histSeq) return null;
+      var items = data && Array.isArray(data.items) ? data.items : [];
+      if (items.length) {
+        state.history = state.history.concat(items);
+        appendHistoryCells(items);
+        state.shown = state.history.length;
+      }
+      var total = Number(data && data.total);
+      if (Number.isFinite(total)) state.total = total;
+      populateHistoryFacets(data && data.facets);
+      $("historyMeta").textContent = "共 " + state.total + " 张";
+      $("moreBtn").hidden = state.shown >= state.total || !items.length;
+      return data;
+    }).catch(function (e) {
+      toast("加载更多失败：" + (e.message || e));
+    }).finally(function () {
+      if (seq === state.histSeq) {
+        state.histMoreLoading = false;
+        btn.disabled = false;
+      }
+    });
+  }
+
+  function reloadHistoryFromFilters() {
+    updateHistorySelectionUI();
+    loadHistory().catch(function (e) { toast("筛选历史失败：" + (e.message || e)); });
+  }
+
+  function resetHistoryFilters() {
+    if (state.filterDebounceTimer) window.clearTimeout(state.filterDebounceTimer);
+    $("histQ").value = "";
+    $("histWorkflow").value = "";
+    $("histModel").value = "";
+    $("histSource").value = "";
+    resetHistoryCombos();
+    $("histFav").checked = false;
+    $("histSort").value = "newest";
+    reloadHistoryFromFilters();
+  }
+
+  function paintFavButton(btn, fav) {
+    if (!btn) return;
+    btn.className = "hist-fav" + (fav ? " is-fav" : "");
+    btn.textContent = fav ? "★" : "☆";
+    btn.title = fav ? "取消收藏" : "收藏";
+    btn.setAttribute("aria-label", fav ? "取消收藏" : "收藏");
+    btn.setAttribute("aria-pressed", fav ? "true" : "false");
   }
 
   function historyCell(item) {
@@ -661,6 +2487,34 @@
       tag.textContent = "无记录";
       cell.appendChild(tag);
     }
+
+    var check = document.createElement("input");
+    check.type = "checkbox";
+    check.className = "hist-select";
+    check.dataset.file = item.file || "";
+    check.setAttribute("aria-label", "选择图片 " + (item.file || ""));
+    check.title = "选择用于批量操作";
+    check.checked = !!(state.histSelected && state.histSelected[item.file]);
+    check.addEventListener("click", function (e) { if (e && e.stopPropagation) e.stopPropagation(); });
+    check.addEventListener("change", function () {
+      if (!state.histSelected) state.histSelected = {};
+      if (check.checked) state.histSelected[item.file] = true;
+      else delete state.histSelected[item.file];
+      updateHistorySelectionUI();
+    });
+    cell.appendChild(check);
+
+    var favBtn = document.createElement("button");
+    favBtn.type = "button";
+    favBtn.dataset.file = item.file || "";
+    paintFavButton(favBtn, !!item.favorite);
+    favBtn.addEventListener("click", function (e) {
+      if (e && e.stopPropagation) e.stopPropagation();
+      if (favBtn.disabled) return;
+      toggleFavorite(item.file, !item.favorite, favBtn).catch(function () {});
+    });
+    cell.appendChild(favBtn);
+
     cell.addEventListener("click", function () { openDrawer(item); });
     // 缩略图
     apiGet("page/thumb", { file: item.file }).then(function (r) {
@@ -670,9 +2524,273 @@
     return cell;
   }
 
-  /* ---------- 详情抽屉 ---------- */
+  function applyFavoriteState(file, fav) {
+    (state.history || []).forEach(function (item) {
+      if (item && item.file === file) item.favorite = !!fav;
+    });
+    if (state.current && state.current.file === file) state.current.favorite = !!fav;
+    var favBtns = $("historyGrid").querySelectorAll(".hist-fav");
+    for (var i = 0; i < favBtns.length; i++) {
+      if (favBtns[i].dataset && favBtns[i].dataset.file === file) paintFavButton(favBtns[i], !!fav);
+    }
+    paintDrawerFavorite();
+  }
+
+  function toggleFavorite(file, next, sourceBtn) {
+    if (!file) return Promise.resolve(null);
+    if (!state.favPending || typeof state.favPending !== "object") state.favPending = {};
+    if (state.favPending[file]) return state.favPending[file];
+    if (sourceBtn) sourceBtn.disabled = true;
+    var request = apiPost("page/favorite", { file: file, favorite: !!next }).then(function (data) {
+      var fav = data && typeof data.favorite === "boolean" ? data.favorite : !!next;
+      applyFavoriteState(file, fav);
+      toast(fav ? "已收藏" : "已取消收藏");
+      return data;
+    }).catch(function (e) {
+      toast("收藏操作失败：" + (e.message || e));
+      throw e;
+    }).finally(function () {
+      if (state.favPending[file] === request) delete state.favPending[file];
+      if (sourceBtn) sourceBtn.disabled = false;
+    });
+    state.favPending[file] = request;
+    return request;
+  }
+
+  /* ---------- 详情抽屉（v4.0.0 参数 / 收藏 / 元数据 / 重跑） ---------- */
+  function formatParamsText(params) {
+    if (!params || typeof params !== "object") return "—";
+    var parts = [];
+    if (Object.prototype.hasOwnProperty.call(params, "seed")) {
+      parts.push("seed=" + (params.seed === null || params.seed === undefined || params.seed === "" ? "随机" : params.seed));
+    }
+    if (params.steps !== undefined && params.steps !== null && params.steps !== "") parts.push("steps=" + params.steps);
+    if (params.cfg !== undefined && params.cfg !== null && params.cfg !== "") parts.push("cfg=" + params.cfg);
+    if (params.sampler_name) parts.push("采样器=" + params.sampler_name);
+    if (params.scheduler) parts.push("调度器=" + params.scheduler);
+    return parts.length ? parts.join(" · ") : "—";
+  }
+
+  function paintDrawerFavorite() {
+    var btn = $("dFavorite");
+    if (!btn) return;
+    var item = state.current;
+    var fav = !!(item && item.favorite);
+    btn.disabled = !item || state.dFavBusy;
+    btn.textContent = fav ? "★ 已收藏（点击取消）" : "☆ 收藏";
+    btn.setAttribute("aria-pressed", fav ? "true" : "false");
+  }
+
+  function paintDrawerActionButtons() {
+    var hasFile = !!(state.current && state.current.file);
+    var metaBtn = $("dMeta");
+    if (metaBtn) {
+      metaBtn.disabled = !hasFile || state.dMetaBusy;
+      metaBtn.textContent = state.dMetaBusy ? "准备元数据…" : "下载元数据 PNG";
+    }
+    var rerunBtn = $("dRerun");
+    if (rerunBtn) {
+      rerunBtn.disabled = !state.current || state.dRerunBusy;
+      rerunBtn.textContent = state.dRerunBusy ? "处理中…" : "重跑（填入文生图）";
+    }
+  }
+
+  function timestampStamp() {
+    var d = new Date();
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return String(d.getFullYear()) + p(d.getMonth() + 1) + p(d.getDate()) + "-" + p(d.getHours()) + p(d.getMinutes()) + p(d.getSeconds());
+  }
+
+  function triggerAnchorDownload(href, filename, revokeAfter) {
+    var a = document.createElement("a");
+    a.href = href;
+    a.download = filename;
+    a.style.display = "none";
+    document.body.appendChild(a);
+    a.click();
+    removeNode(a);
+    if (revokeAfter && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+      window.setTimeout(function () { try { URL.revokeObjectURL(href); } catch (e) { /* ignore */ } }, 1000);
+    }
+  }
+
+  function downloadDataUrl(filename, dataUrl) {
+    triggerAnchorDownload(dataUrl, filename, false);
+  }
+
+  function downloadText(filename, text, mime) {
+    var blob = null;
+    try { blob = new Blob([text], { type: mime || "application/json;charset=utf-8" }); } catch (e) { blob = null; }
+    if (blob && typeof URL !== "undefined" && typeof URL.createObjectURL === "function") {
+      triggerAnchorDownload(URL.createObjectURL(blob), filename, true);
+      return;
+    }
+    triggerAnchorDownload("data:" + (mime || "application/json") + ";charset=utf-8," + encodeURIComponent(text), filename, false);
+  }
+
+  function setParamSelectValue(sel, val) {
+    if (!sel) return;
+    var v = val === undefined || val === null ? "" : String(val);
+    if (!v) return;
+    var exists = false;
+    var opts = sel.options || sel.children || [];
+    for (var i = 0; i < opts.length; i++) {
+      if (opts[i] && String(opts[i].value) === v) { exists = true; break; }
+    }
+    if (!exists) {
+      var opt = document.createElement("option");
+      opt.value = v;
+      opt.textContent = v + "（历史）";
+      sel.appendChild(opt);
+    }
+    sel.value = v;
+  }
+
+  function applyHistoryParamsToTxt2img(item) {
+    var p = item.params && typeof item.params === "object" ? item.params : {};
+    var ids = PARAM_IDS.gen;
+    var hasDefaults = !!(state.generationDefaults && typeof state.generationDefaults === "object");
+    var baselined = hasDefaults ? applyParamDefaults("gen", state.generationDefaults) : false;
+    if (!baselined) {
+      // 没有可用默认值时先清空旧编辑，避免缺失字段沿用上一张图/上一个工作流的参数
+      invalidateParamControls("gen", "");
+    }
+    function has(key) { return Object.prototype.hasOwnProperty.call(p, key); }
+    var seedEl = $(ids.seed);
+    if (seedEl && has("seed")) {
+      seedEl.disabled = false;
+      seedEl.value = (p.seed !== undefined && p.seed !== null && p.seed !== "") ? String(p.seed) : "";
+    }
+    var stepsEl = $(ids.steps);
+    if (stepsEl && p.steps !== undefined && p.steps !== null && p.steps !== "") {
+      stepsEl.disabled = false;
+      stepsEl.value = String(p.steps);
+    }
+    var cfgEl = $(ids.cfg);
+    if (cfgEl && p.cfg !== undefined && p.cfg !== null && p.cfg !== "") {
+      cfgEl.disabled = false;
+      cfgEl.value = String(p.cfg);
+    }
+    var samplerEl = $(ids.sampler);
+    var samplerVal = p.sampler_name || p.sampler || "";
+    if (samplerEl && samplerVal) {
+      samplerEl.disabled = false;
+      setParamSelectValue(samplerEl, samplerVal);
+    }
+    var schedulerEl = $(ids.scheduler);
+    var schedulerVal = p.scheduler || p.scheduler_name || "";
+    if (schedulerEl && schedulerVal) {
+      schedulerEl.disabled = false;
+      setParamSelectValue(schedulerEl, schedulerVal);
+    }
+    var seedRandom = $(ids.seedRandom);
+    if (seedRandom && seedEl) seedRandom.disabled = seedEl.disabled;
+    $("drawPrompt").value = item.prompt || "";
+    var meta = $(ids.meta);
+    if (meta) meta.textContent = "已填入历史参数（" + (item.file || "历史记录") + "）" + (hasDefaults ? "" : "；工作流默认参数未就绪，仅填入历史参数") + "；LoRA 沿用当前选择，请确认后生成";
+    resetPreflightBox();
+  }
+
+  function toggleCurrentFavorite() {
+    var item = state.current;
+    if (!item || !item.file || state.dFavBusy) return;
+    state.dFavBusy = true;
+    paintDrawerFavorite();
+    toggleFavorite(item.file, !item.favorite, null).catch(function () {}).finally(function () {
+      state.dFavBusy = false;
+      paintDrawerFavorite();
+    });
+  }
+
+  function downloadCurrentMetaPng() {
+    if (state.dMetaBusy) return;
+    var item = state.current;
+    if (!item || !item.file) { toast("当前记录缺少文件名，无法导出元数据"); return; }
+    state.dMetaBusy = true;
+    paintDrawerActionButtons();
+    apiPost("page/export-metadata", { file: item.file, format: "png" }).then(function (data) {
+      var url = data && (data.data_url || data.dataUrl);
+      if (!url) throw new Error((data && (data.message || data.error)) || "服务端未返回 PNG 元数据");
+      var base = String(item.file || "comfyui").replace(/\.[^.]+$/, "");
+      var filename = (base || "comfyui") + ".meta.png";
+      downloadDataUrl(filename, url);
+      toast("已下载元数据 PNG：" + filename);
+    }).catch(function (e) {
+      toast("下载元数据 PNG 失败：" + (e.message || e));
+    }).finally(function () {
+      state.dMetaBusy = false;
+      paintDrawerActionButtons();
+    });
+  }
+
+  function rerunCurrent() {
+    if (state.dRerunBusy) return;
+    var item = state.current;
+    if (!item) return;
+    var targetWorkflow = item.workflow || "";
+    var current = currentWorkflowName();
+    var needSwitch = !!(targetWorkflow && targetWorkflow !== current);
+    var isAdmin = state.isAdmin === true;
+    if (needSwitch && !isAdmin) {
+      applyHistoryParamsToTxt2img(item);
+      switchPanel("txt2img");
+      if (typeof toast === "function") toast("已填入历史参数；该图片工作流为 " + targetWorkflow + "，当前为 " + current + "。普通用户不自动切换，请联系管理员切换后再生成");
+      return;
+    }
+    if (!needSwitch) {
+      applyHistoryParamsToTxt2img(item);
+      switchPanel("txt2img");
+      toast("已按历史记录填入文生图参数，请确认后生成");
+      return;
+    }
+    if (!window.confirm("该图片使用工作流 " + targetWorkflow + "，当前为 " + current + "。先切换到 " + targetWorkflow + " 并填入参数？")) return;
+    state.dRerunBusy = true;
+    paintDrawerActionButtons();
+    apiPost("page/switch-workflow", { file: targetWorkflow }).then(function (r) {
+      toast((r && (r.message || r.data && r.data.message)) || ("已切换到工作流 " + targetWorkflow));
+      setCurrentWorkflowIdentity(targetWorkflow);
+      state.genDefaultsWorkflow = targetWorkflow;
+      state.generationDefaults = null;
+      // 等默认参数基线就绪后再写入历史参数，避免默认响应覆盖历史值
+      return loadGenerationDefaults(targetWorkflow).then(function () {
+        applyHistoryParamsToTxt2img(item);
+        switchPanel("txt2img");
+        toast("已切换到工作流 " + targetWorkflow + " 并填入历史参数，请确认后生成");
+        loadStatus();
+        loadWorkflows({ skipDefaults: true });
+        loadSize();
+        loadModels();
+        loadLoras();
+        loadI2iWorkflows().then(function () {
+          if (state.panel === "img2img") {
+            state.i2iLorasLoaded = false;
+            loadI2iModels();
+            loadI2iLoras();
+          }
+          if (!i2iWorkflowValue()) loadI2iDefaults();
+        });
+      });
+    }).catch(function (e) {
+      toast("切换工作流失败：" + (e.message || e));
+    }).finally(function () {
+      state.dRerunBusy = false;
+      paintDrawerActionButtons();
+    });
+  }
+
   function openDrawer(item) {
+    var seq = ++state.drawerSeq;
     state.current = item;
+    state.dFavBusy = false;
+    state.dMetaBusy = false;
+    state.dRerunBusy = false;
+    if ($("deleteImg")) $("deleteImg").disabled = false;
+    var downloadLink = $("dDownload");
+    if (downloadLink) {
+      if (typeof downloadLink.removeAttribute === "function") downloadLink.removeAttribute("href");
+      else downloadLink.href = "";
+      downloadLink.download = item.file || "comfyui.png";
+    }
     $("dTime").textContent = fmtTime(item.ts);
     $("dPrompt").textContent = item.prompt || "（未记录，历史遗留图片）";
     $("dWorkflow").textContent = item.workflow || "—";
@@ -680,26 +2798,42 @@
     $("dModel").textContent = models.length ? models.map(function (model) {
       return (model.type ? model.type + "：" : "") + (model.name || "");
     }).filter(Boolean).join("、") : "未记录（旧历史或非标准加载器）";
-    $("dLora").textContent = item.loras && item.loras.length ? item.loras.join("、") : "—";
+    $("dLora").textContent = item.loras && item.loras.length ? (Array.isArray(item.loras) ? item.loras.join("、") : String(item.loras)) : "—";
     $("dSource").textContent = item.source || "—";
     $("dUser").textContent = item.user || "—";
+    if ($("dParams")) $("dParams").textContent = formatParamsText(item.params);
+    paintDrawerFavorite();
+    paintDrawerActionButtons();
     var img = $("dImg");
     img.src = "";
     img.alt = item.file || "";
-    apiGet("page/image", { file: item.file }).then(function (r) {
-      if (r && r.data_url) {
-        img.src = r.data_url;
-        $("dDownload").href = r.data_url;
-        $("dDownload").download = item.file || "comfyui.png";
-      }
-    }).catch(function (e) { toast("读取原图失败：" + (e.message || e)); });
+    if (item.file) {
+      apiGet("page/image", { file: item.file }).then(function (r) {
+        if (seq !== state.drawerSeq || state.current !== item) return;
+        if (r && r.data_url) {
+          img.src = r.data_url;
+          $("dDownload").href = r.data_url;
+          $("dDownload").download = item.file || "comfyui.png";
+        } else {
+          toast("读取原图失败：服务端未返回图片数据");
+        }
+      }).catch(function (e) {
+        if (seq !== state.drawerSeq || state.current !== item) return;
+        toast("读取原图失败：" + (e.message || e));
+      });
+    } else {
+      toast("当前记录缺少文件名，无法读取原图");
+    }
     $("drawerMask").hidden = false;
   }
 
   function closeDrawer() {
+    state.drawerSeq++;
     $("drawerMask").hidden = true;
     $("dImg").src = "";
     state.current = null;
+    paintDrawerFavorite();
+    paintDrawerActionButtons();
   }
 
   function fallbackCopy(text) {
@@ -717,49 +2851,179 @@
     return ok;
   }
 
+  function writeClipboard(text, done, fail) {
+    var okCb = function () { if (done) done(); };
+    var failCb = function () { if (fail) fail(); };
+    try {
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        navigator.clipboard.writeText(text).then(okCb).catch(function () {
+          // iframe 失焦 / 非 https 等场景 Clipboard API 被拒时走兜底
+          try { window.focus(); } catch (e) {}
+          if (window.top && window.top !== window) { try { window.top.focus(); } catch (e) {} }
+          var ok = false;
+          try { ok = fallbackCopy(text); } catch (e) { ok = false; }
+          ok ? okCb() : failCb();
+        });
+        return;
+      }
+    } catch (e) { /* fall through */ }
+    var okFallback = false;
+    try { okFallback = fallbackCopy(text); } catch (e) { okFallback = false; }
+    okFallback ? okCb() : failCb();
+  }
+
   function copyPrompt() {
     var text = state.current && state.current.prompt;
     if (!text) { toast("该图片没有记录提示词"); return; }
-    var done = function () { toast("已复制"); };
-    var fail = function () { toast("复制失败，请长按手动复制"); };
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      navigator.clipboard.writeText(text).then(done).catch(function () {
-        // iframe 失焦 / 非 https 等场景 Clipboard API 被拒时走兜底
-        try { window.focus(); } catch (e) {}
-        if (window.top && window.top !== window) { try { window.top.focus(); } catch (e) {} }
-        fallbackCopy(text) ? done() : fail();
-      });
-    } else {
-      fallbackCopy(text) ? done() : fail();
+    writeClipboard(text, function () { toast("已复制"); }, function () { toast("复制失败，请长按手动复制"); });
+  }
+
+  function historyEntryLabel(entry) {
+    if (typeof entry === "string") return entry;
+    if (entry && typeof entry === "object") {
+      if (entry.file) return String(entry.file) + (entry.message ? "：" + entry.message : (entry.reason ? "：" + entry.reason : ""));
+      if (entry.message) return String(entry.message);
     }
+    return "未知错误";
+  }
+
+  function historyEntryFile(entry) {
+    if (typeof entry === "string") return entry;
+    if (entry && typeof entry === "object" && entry.file !== undefined && entry.file !== null) return String(entry.file);
+    return "";
+  }
+
+  function normalizeDeletedFiles(data) {
+    var raw = data && data.deleted;
+    var out = [];
+    function add(value) {
+      if (Array.isArray(value)) { value.forEach(add); return; }
+      var file = historyEntryFile(value);
+      if (file && out.indexOf(file) < 0) out.push(file);
+    }
+    if (raw !== undefined && raw !== null && raw !== true) add(raw);
+    return out;
+  }
+
+  function removeHistoryFile(file) {
+    var idx = -1;
+    for (var i = 0; i < state.history.length; i++) {
+      if (state.history[i] && state.history[i].file === file) { idx = i; break; }
+    }
+    if (state.histSelected) delete state.histSelected[file];
+    if (idx < 0) {
+      if (state.current && state.current.file === file) closeDrawer();
+      return false;
+    }
+    state.history.splice(idx, 1);
+    state.total = Math.max(0, state.total - 1);
+    state.shown = Math.max(0, state.shown - 1);
+    var cells = $("historyGrid").querySelectorAll(".h-cell");
+    var targetCell = null;
+    for (var j = 0; j < cells.length; j++) {
+      if (cells[j] && cells[j].dataset && cells[j].dataset.file === file) { targetCell = cells[j]; break; }
+    }
+    if (!targetCell && cells[idx]) targetCell = cells[idx];
+    removeNode(targetCell);
+    if (state.current && state.current.file === file) closeDrawer();
+    $("historyMeta").textContent = "共 " + state.total + " 张";
+    if (!state.history.length) {
+      $("historyGrid").innerHTML = state.total > 0
+        ? '<div class="empty">已加载的记录已删除，点击“加载更多”获取其余记录</div>'
+        : '<div class="empty">暂无出图记录</div>';
+    }
+    $("moreBtn").hidden = state.shown >= state.total || state.total <= 0;
+    return true;
+  }
+
+  function deleteSelectedHistory() {
+    if (state.histBatchDeleting) return;
+    var files = selectedHistoryFiles();
+    if (!files.length) { toast("请先勾选要删除的图片"); return; }
+    if (!window.confirm("删除选中的 " + files.length + " 张图片及其记录？不可恢复。")) return;
+    state.histBatchDeleting = true;
+    var btn = $("histBatchDelete");
+    var oldText = btn.textContent || "批量删除";
+    btn.textContent = "删除中…";
+    updateHistorySelectionUI();
+    apiPost("page/delete", { files: files, batch: true }).then(function (data) {
+      var deletedFiles = normalizeDeletedFiles(data);
+      var failed = data && Array.isArray(data.failed) ? data.failed : [];
+      var skipped = data && Array.isArray(data.skipped) ? data.skipped : [];
+      var msg;
+      if (deletedFiles.length || failed.length || skipped.length) {
+        msg = "已删除 " + deletedFiles.length + " 张";
+        if (failed.length) msg += "，失败 " + failed.length + " 张（" + historyEntryLabel(failed[0]) + "）";
+        if (skipped.length) msg += "，跳过 " + skipped.length + " 张" + (!failed.length ? "（" + historyEntryLabel(skipped[0]) + "）" : "");
+      } else {
+        msg = "批量删除未完成：" + ((data && (data.message || data.error)) || "服务端未确认删除，请刷新后重试");
+      }
+      toast(msg);
+      // 只移除服务端明确确认删除的文件；失败/跳过的条目保留勾选和卡片
+      deletedFiles.forEach(function (file) { removeHistoryFile(file); });
+      updateHistorySelectionUI();
+      if (deletedFiles.length) loadStatus();
+    }).catch(function (e) {
+      toast("批量删除失败：" + (e.message || e));
+    }).finally(function () {
+      state.histBatchDeleting = false;
+      btn.textContent = oldText;
+      updateHistorySelectionUI();
+    });
+  }
+
+  function exportHistoryMetadata() {
+    if (state.histExporting) return;
+    var files = selectedHistoryFiles();
+    if (!files.length) {
+      files = (state.history || []).map(function (x) { return x.file; }).filter(Boolean);
+    }
+    if (!files.length) { toast("没有可导出的历史记录"); return; }
+    state.histExporting = true;
+    var btn = $("histExport");
+    var oldText = btn.textContent || "导出元数据 JSON";
+    btn.textContent = "导出中…";
+    updateHistorySelectionUI();
+    apiPost("page/export-metadata", { files: files, format: "json" }).then(function (data) {
+      var items = data && Array.isArray(data.items) ? data.items : [];
+      var filename = "comfyui-metadata-" + timestampStamp() + ".json";
+      downloadText(filename, JSON.stringify({ items: items }, null, 2), "application/json;charset=utf-8");
+      toast("已导出 " + items.length + " 条元数据：" + filename);
+    }).catch(function (e) {
+      toast("导出元数据失败：" + (e.message || e));
+    }).finally(function () {
+      state.histExporting = false;
+      btn.textContent = oldText;
+      updateHistorySelectionUI();
+    });
   }
 
   function deleteCurrent() {
     var item = state.current;
-    if (!item) return;
+    if (!item || !item.file) return;
+    var btn = $("deleteImg");
+    if (btn && btn.disabled) return;
     if (!window.confirm("删除图片 " + (item.file || "") + " 及其记录？不可恢复。")) return;
-    apiPost("page/delete", { file: item.file }).then(function () {
-      toast("已删除");
+    if (btn) btn.disabled = true;
+    apiPost("page/delete", { file: item.file }).then(function (data) {
+      var deletedFiles = normalizeDeletedFiles(data);
+      if (data && data.deleted === true) deletedFiles.push(item.file);
+      var failed = data && Array.isArray(data.failed) ? data.failed : [];
+      var skipped = data && Array.isArray(data.skipped) ? data.skipped : [];
+      if (deletedFiles.indexOf(item.file) < 0) {
+        var related = failed.concat(skipped).filter(function (entry) { return historyEntryFile(entry) === item.file; });
+        var reason = related.length ? historyEntryLabel(related[0]) : ((data && (data.message || data.error)) || "服务端未确认删除该图片");
+        toast("删除失败：" + reason);
+        return;
+      }
       // 增量移除：不重置列表与「加载更多」状态，保持滚动位置
-      var idx = -1;
-      for (var i = 0; i < state.history.length; i++) {
-        if (state.history[i].file === item.file) { idx = i; break; }
-      }
-      if (idx >= 0) {
-        state.history.splice(idx, 1);
-        state.total = Math.max(0, state.total - 1);
-        state.shown = Math.max(0, state.shown - 1);
-        var cells = $("historyGrid").querySelectorAll(".h-cell");
-        if (cells[idx]) cells[idx].remove();
-      }
-      $("historyMeta").textContent = "共 " + state.total + " 张";
-      if (!state.history.length) {
-        $("historyGrid").innerHTML = '<div class="empty">暂无出图记录</div>';
-        $("moreBtn").hidden = true;
-      }
-      closeDrawer();
+      removeHistoryFile(item.file);
+      updateHistorySelectionUI();
+      toast("已删除");
       loadStatus();
-    }).catch(function (e) { toast("删除失败：" + (e.message || e)); });
+    }).catch(function (e) { toast("删除失败：" + (e.message || e)); }).finally(function () {
+      if (btn) btn.disabled = false;
+    });
   }
 
   /* ---------- 全屏查看 ---------- */
@@ -794,7 +3058,7 @@
 
 
   /* ================= 三页导航 ================= */
-  var PANELS = ["txt2img", "img2img", "reverse"];
+  var PANELS = ["txt2img", "img2img", "reverse", "queue"];
   var PANEL_TITLES = { txt2img: "文生图", img2img: "图生图", reverse: "反推" };
 
   function switchPanel(name) {
@@ -812,12 +3076,19 @@
     try { window.localStorage.setItem("comfyui.panel", name); } catch (e) { /* ignore */ }
     if (name === "img2img") {
       loadI2iWorkflows().then(function () {
+        maybeLoadI2iDefaults();
         return loadI2iModels();
       }).then(function () {
         if (!state.i2iLorasLoaded) return loadI2iLoras();
       });
     }
     if (name === "reverse") loadTagReverseInfo();
+    if (name === "queue") {
+      loadStatus();
+      ensureQueuePoll();
+    } else {
+      stopQueuePollIfIdle();
+    }
   }
 
   function restorePanel() {
@@ -846,7 +3117,9 @@
       preview.hidden = true;
       img.removeAttribute("src");
       if (btn) btn.disabled = true;
-      if (isRev) $("revCopyAll").disabled = true;
+      if (isRev) {
+        syncReverseActionButtons();
+      }
       return;
     }
     preview.hidden = false;
@@ -860,6 +3133,10 @@
       });
     }
     if (btn) btn.disabled = false;
+    if (isRev) {
+      if ($("revAddTagBtn")) $("revAddTagBtn").disabled = false;
+      syncReverseActionButtons();
+    }
   }
 
   function loadPickerGrid(target) {
@@ -956,20 +3233,24 @@
       tries += 1;
       if (tries > (opts.maxTries || 900)) {
         onUpdate({ status: "failed", message: "状态轮询已达上限，请检查 ComfyUI 队列。" });
+        stopQueuePollIfIdle();
         return;
       }
       apiGet("page/generation-status", { task_id: taskId }).then(function (task) {
         errors = 0;
         if (task.status === "queued" || task.status === "generating" || task.status === "running" || task.status === "canceling") {
           onUpdate(task);
+          ensureQueuePoll();
           window.setTimeout(tick, 1200);
           return;
         }
         onUpdate(task);
+        stopQueuePollIfIdle();
       }).catch(function (e) {
         errors += 1;
         if (errors < 3) { window.setTimeout(tick, 1800); return; }
         onUpdate({ status: "failed", message: (e.message || "读取任务状态失败") + "；请检查 ComfyUI 队列。" });
+        stopQueuePollIfIdle();
       });
     }
     tick();
@@ -1151,9 +3432,9 @@
     var box = $("i2iResult");
     box.textContent = "";
     if (!task) return;
-    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : task.status === "canceled" ? "state-warn" : "state-pending");
+    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : (task.status === "canceled" || task.status === "canceling") ? "state-warn" : "state-pending");
     var text = document.createElement("span");
-    text.textContent = task.message || task.status || "";
+    text.textContent = task.message || CANCEL_STATUS[task.status] || task.status || "";
     box.appendChild(text);
     if (task.status === "completed" && task.file) {
       var open = document.createElement("button");
@@ -1196,7 +3477,12 @@
       toast("LoRA 权重必须是有效数字，范围 " + state.loraStrengthMin + ".." + state.loraStrengthMax);
       return;
     }
-    var payload = { prompt: prompt, denoise: denoise, loras: loras };
+    var params;
+    try { params = collectGenerationParams("i2i"); } catch (err) {
+      toast("参数无效：" + (err.message || err));
+      return;
+    }
+    var payload = { prompt: prompt, denoise: denoise, loras: loras, params: params };
     var wfSel = $("i2iWorkflow");
     var wf = wfSel ? String(wfSel.value || "") : "";
     if (wf) payload.workflow = wf;
@@ -1210,24 +3496,43 @@
     state.i2iTaskId = null;
     state.i2iCancelPending = false;
     $("i2iBtn").disabled = true;
-    $("i2iBtn").textContent = "提交中…";
-    syncCancelButton("i2iCancel", true, false);
-    renderI2iResult({ status: "pending", message: "已提交，正在重绘…" });
-    apiPost("page/img2img", payload).then(function (result) {
-      state.i2iTaskId = result.task_id || null;
+    $("i2iBtn").textContent = "预检中…";
+    syncCancelButton("i2iCancel", false, false);
+    ensureQueuePoll();
+    apiPost("page/preflight", buildI2iPreflight(payload)).then(function (preflight) {
+      var gate = renderPreflight(preflight, "图生图预检");
+      if (gate.blocking) {
+        var blocked = new Error(gate.message || "预检未通过");
+        blocked.preflightBlocked = true;
+        throw blocked;
+      }
+      $("i2iBtn").textContent = "提交中…";
+      syncCancelButton("i2iCancel", true, false);
+      renderI2iResult({ status: "pending", message: "已提交，正在重绘…" });
+      return apiPost("page/img2img", payload);
+    }, function (err) {
+      var failed = new Error("预检请求失败：" + (err.message || err));
+      failed.preflightBlocked = true;
+      throw failed;
+    }).then(function (result) {
+      var taskId = result && (result.task_id || result.id);
+      if (!taskId) throw new Error((result && result.message) || "服务端未返回任务 ID");
+      state.i2iTaskId = taskId;
+      state.i2iCancelPending = false;
       $("i2iBtn").textContent = "重绘中…";
-      pollTask(result.task_id, function (task) {
+      syncCancelButton("i2iCancel", true, false);
+      pollTask(taskId, function (task) {
         renderI2iResult(task);
-        if (task.status !== "queued" && task.status !== "generating" && task.status !== "running" && task.status !== "canceling") {
-          state.i2iBusy = false;
-          state.i2iTaskId = null;
-          state.i2iCancelPending = false;
-          $("i2iBtn").disabled = !state.i2iSource;
-          $("i2iBtn").textContent = "开始重绘";
-          syncCancelButton("i2iCancel", false, false);
-          loadStatus();
-          loadHistory();
-        }
+        if (task.status === "queued" || task.status === "generating" || task.status === "running" || task.status === "canceling") return;
+        state.i2iBusy = false;
+        state.i2iTaskId = null;
+        state.i2iCancelPending = false;
+        $("i2iBtn").disabled = !state.i2iSource;
+        $("i2iBtn").textContent = "开始重绘";
+        syncCancelButton("i2iCancel", false, false);
+        loadStatus();
+        loadHistory();
+        stopQueuePollIfIdle();
       });
     }).catch(function (e) {
       state.i2iBusy = false;
@@ -1237,6 +3542,8 @@
       $("i2iBtn").textContent = "开始重绘";
       syncCancelButton("i2iCancel", false, false);
       renderI2iResult({ status: "failed", message: e.message || "提交失败" });
+      toast(e.message || "提交失败");
+      stopQueuePollIfIdle();
     });
   }
 
@@ -1251,6 +3558,7 @@
     $("i2iResult").textContent = "";
     if (!state.i2iBusy) syncCancelButton("i2iCancel", false, false);
     $("i2iHistoryPicker").hidden = true;
+    resetPreflightBox();
     document.querySelectorAll("#i2iLoraControls .lora-row").forEach(function (row) {
       var item = state.i2iLoras[Number(row.dataset.loraIndex)] || {};
       row.querySelector(".lora-enabled").checked = !!item.default_active;
@@ -1263,6 +3571,300 @@
   }
 
   /* ================= 反推 ================= */
+  function cleanRevTag(tag) {
+    return String(tag == null ? "" : tag).replace(/\s+/g, " ").trim();
+  }
+
+  function reverseCategoryTags(category) {
+    var raw = [];
+    if (category && Array.isArray(category.tags)) raw = category.tags;
+    else if (category && Array.isArray(category.text)) raw = category.text;
+    else if (category && typeof category.text === "string") raw = category.text.split(/[,，]+/);
+    var out = [];
+    raw.forEach(function (tag) {
+      var text = cleanRevTag(tag);
+      if (!text) return;
+      var lc = text.toLowerCase();
+      if (!out.some(function (x) { return x.toLowerCase() === lc; })) out.push(text);
+    });
+    return out;
+  }
+
+  function initReverseEditFromTask(task) {
+    var rawCats = task && Array.isArray(task.categories) ? task.categories : [];
+    var allRaw = null;
+    rawCats.forEach(function (c) { if (c && c.key === "all") allRaw = c; });
+    var specific = rawCats.filter(function (c) { return c && c.key !== "all"; });
+    var allTags = [];
+    function pushUnique(tag) {
+      var text = cleanRevTag(tag);
+      if (!text) return;
+      var lc = text.toLowerCase();
+      if (!allTags.some(function (t) { return t.toLowerCase() === lc; })) allTags.push(text);
+    }
+    if (allRaw) reverseCategoryTags(allRaw).forEach(pushUnique);
+    else if (task && Array.isArray(task.tags)) task.tags.forEach(pushUnique);
+    specific.forEach(function (c) { reverseCategoryTags(c).forEach(pushUnique); });
+
+    var groups = [];
+    if (!specific.length) {
+      if (!allTags.length) {
+        rawCats.forEach(function (c) { reverseCategoryTags(c).forEach(pushUnique); });
+      }
+      var onlyLabel = (allRaw && (allRaw.label || allRaw.key)) || "全部标签";
+      groups.push({ key: (allRaw && allRaw.key) || "all", label: onlyLabel, tags: allTags.slice() });
+    } else {
+      specific.forEach(function (c, index) {
+        var key = c.key == null ? "cat_" + index : String(c.key);
+        groups.push({ key: key, label: c.label || c.key || ("分类 " + (index + 1)), tags: [] });
+      });
+      var fallbackLabel = "未分类";
+      rawCats.forEach(function (c) {
+        if (!c || c.key === "all") return;
+        if ((c.key === "uncategorized" || c.key === "other") && c.label) fallbackLabel = c.label;
+      });
+      var fallback = { key: "__uncategorized__", label: fallbackLabel, tags: [] };
+      var lowerSets = specific.map(function (c) {
+        var set = {};
+        reverseCategoryTags(c).forEach(function (t) { set[t.toLowerCase()] = true; });
+        return set;
+      });
+      allTags.forEach(function (tag) {
+        var lc = tag.toLowerCase();
+        var placed = false;
+        for (var i = 0; i < groups.length; i++) {
+          if (lowerSets[i][lc]) { groups[i].tags.push(tag); placed = true; break; }
+        }
+        if (!placed) fallback.tags.push(tag);
+      });
+      if (fallback.tags.length) groups.push(fallback);
+      // 保持后端 all 列表里的 tag 顺序；分类仍显示后端 label。
+      groups.forEach(function (g) {
+        var best = Number.MAX_SAFE_INTEGER;
+        g.tags.forEach(function (t) {
+          var lc = t.toLowerCase();
+          var idx = -1;
+          for (var i = 0; i < allTags.length; i++) { if (allTags[i].toLowerCase() === lc) { idx = i; break; } }
+          if (idx >= 0 && idx < best) best = idx;
+        });
+        g._order = best;
+      });
+      groups.sort(function (a, b) { return a._order - b._order; });
+      groups.forEach(function (g) { delete g._order; });
+    }
+    state.revEdit = { groups: groups, filter: "*" };
+    state.revFilter = "*";
+    state.revLastTags = getEditedTags();
+  }
+
+  function getEditedTags() {
+    var out = [];
+    if (!state.revEdit || !Array.isArray(state.revEdit.groups)) return out;
+    state.revEdit.groups.forEach(function (g) {
+      (g.tags || []).forEach(function (tag) {
+        var text = cleanRevTag(tag);
+        if (!text) return;
+        var lc = text.toLowerCase();
+        if (!out.some(function (x) { return x.toLowerCase() === lc; })) out.push(text);
+      });
+    });
+    return out;
+  }
+
+  function syncReverseActionButtons() {
+    var busy = !!state.revBusy;
+    var src = !!state.revSource;
+    var edit = !!state.revEdit;
+    var count = getEditedTags().length;
+    var canUse = src && edit && !busy && count > 0;
+    var canAdd = src && edit && !busy;
+    if ($("revCopyAll")) $("revCopyAll").disabled = !canUse;
+    if ($("revToTxt2img")) $("revToTxt2img").disabled = !canUse;
+    if ($("revToImg2img")) $("revToImg2img").disabled = !canUse;
+    if ($("revAddTag")) $("revAddTag").disabled = !canAdd;
+    if ($("revAddTagBtn")) $("revAddTagBtn").disabled = !canAdd;
+  }
+
+  function renderReverseFilterBar() {
+    var bar = $("revFilterBar");
+    if (!bar) return;
+    bar.textContent = "";
+    var edit = state.revEdit;
+    if (!edit || !edit.groups.length) return;
+    var filter = edit.filter || "*";
+    var filterOk = filter === "*" || edit.groups.some(function (g) { return g.key === filter; });
+    if (!filterOk) { filter = "*"; edit.filter = "*"; }
+    function addFilter(value, label, count) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tag-filter-btn" + (filter === value ? " active" : "");
+      btn.setAttribute("data-filter", value);
+      btn.setAttribute("aria-pressed", filter === value ? "true" : "false");
+      btn.textContent = label + " (" + count + ")";
+      btn.addEventListener("click", function () { setReverseFilter(value); });
+      bar.appendChild(btn);
+    }
+    addFilter("*", "全部", getEditedTags().length);
+    edit.groups.forEach(function (g) { addFilter(g.key, g.label, (g.tags || []).length); });
+  }
+
+  function renderReverseCategories(task) {
+    if (task && (Array.isArray(task.categories) || Array.isArray(task.tags))) initReverseEditFromTask(task);
+    var card = $("revOutCard");
+    var box = $("revCategories");
+    box.textContent = "";
+    var edit = state.revEdit;
+    if (!edit || !Array.isArray(edit.groups) || !edit.groups.length) {
+      card.hidden = true;
+      $("revOutMeta").textContent = "";
+      renderReverseFilterBar();
+      syncReverseActionButtons();
+      return;
+    }
+    var filter = edit.filter || "*";
+    var filterOk = filter === "*" || edit.groups.some(function (g) { return g.key === filter; });
+    if (!filterOk) { filter = "*"; edit.filter = "*"; }
+    renderReverseFilterBar();
+    var total = getEditedTags().length;
+    edit.groups.forEach(function (group) {
+      if (filter !== "*" && group.key !== filter) return;
+      var wrap = document.createElement("div");
+      wrap.className = "tag-category";
+      wrap.setAttribute("data-category-key", group.key);
+      var head = document.createElement("div");
+      head.className = "tag-category-head";
+      var name = document.createElement("span");
+      name.className = "tag-category-name";
+      name.textContent = group.label;
+      var count = document.createElement("span");
+      count.className = "tag-category-count";
+      count.textContent = (group.tags || []).length + " 个";
+      head.appendChild(name);
+      head.appendChild(count);
+      wrap.appendChild(head);
+      if (!group.tags || !group.tags.length) {
+        var empty = document.createElement("div");
+        empty.className = "tag-empty";
+        empty.textContent = "（无）";
+        wrap.appendChild(empty);
+      } else {
+        var chips = document.createElement("div");
+        chips.className = "tag-chips";
+        group.tags.forEach(function (tag) {
+          var slot = document.createElement("span");
+          slot.className = "tag-chip-wrap";
+          var chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "tag-chip";
+          chip.textContent = tag;
+          chip.title = "点击复制此 tag";
+          chip.setAttribute("data-tag", tag);
+          chip.addEventListener("click", function () {
+            writeClipboard(tag, function () {
+              if (chip.classList) chip.classList.add("copied");
+              window.setTimeout(function () { if (chip.classList) chip.classList.remove("copied"); }, 900);
+              toast("已复制 tag：" + tag);
+            }, function () { toast("复制失败，请手动复制：" + tag); });
+          });
+          var remove = document.createElement("button");
+          remove.type = "button";
+          remove.className = "tag-remove";
+          remove.textContent = "×";
+          remove.title = "删除此 tag";
+          remove.setAttribute("aria-label", "删除 tag " + tag);
+          remove.setAttribute("data-tag", tag);
+          remove.addEventListener("click", function () { removeReverseTag(group.key, tag); });
+          slot.appendChild(chip);
+          slot.appendChild(remove);
+          chips.appendChild(slot);
+        });
+        wrap.appendChild(chips);
+      }
+      box.appendChild(wrap);
+    });
+    card.hidden = false;
+    var filterLabel = "";
+    if (filter !== "*") {
+      edit.groups.forEach(function (g) { if (g.key === filter) filterLabel = g.label; });
+    }
+    $("revOutMeta").textContent = "共 " + total + " 个 tag · " + edit.groups.length + " 个分类"
+      + (filterLabel ? " · 当前筛选：" + filterLabel : "");
+    syncReverseActionButtons();
+  }
+
+  function setReverseFilter(filter) {
+    if (!state.revEdit) return;
+    var value = String(filter || "*");
+    var exists = value === "*" || state.revEdit.groups.some(function (g) { return g.key === value; });
+    state.revEdit.filter = exists ? value : "*";
+    state.revFilter = state.revEdit.filter;
+    renderReverseCategories();
+  }
+
+  function removeReverseTag(categoryKey, tag) {
+    if (!state.revEdit) return;
+    var lc = cleanRevTag(tag).toLowerCase();
+    var removed = 0;
+    state.revEdit.groups.forEach(function (group) {
+      if (group.key !== categoryKey) return;
+      var before = group.tags.length;
+      group.tags = group.tags.filter(function (t) { return String(t).toLowerCase() !== lc; });
+      removed += before - group.tags.length;
+    });
+    if (removed) {
+      state.revLastTags = getEditedTags();
+      renderReverseCategories();
+      toast("已移除 tag：" + tag);
+    }
+  }
+
+  function addReverseTagsFromInput() {
+    var input = $("revAddTag");
+    if (!input) return;
+    if (!state.revEdit || !state.revEdit.groups.length) {
+      toast("请先完成一次反推，再编辑结果");
+      return;
+    }
+    var raw = String(input.value || "").trim();
+    if (!raw) { toast("请输入要添加的 tag"); return; }
+    var candidates = raw.split(/[,，、;；\n]+/).map(cleanRevTag).filter(Boolean);
+    var groups = state.revEdit.groups;
+    var filter = state.revEdit.filter || "*";
+    var target = groups[0];
+    if (filter !== "*") {
+      groups.forEach(function (g) { if (g.key === filter) target = g; });
+    }
+    var existing = getEditedTags().map(function (t) { return t.toLowerCase(); });
+    var added = 0;
+    candidates.forEach(function (tag) {
+      var lc = tag.toLowerCase();
+      if (existing.indexOf(lc) >= 0) return;
+      target.tags.push(tag);
+      existing.push(lc);
+      added += 1;
+    });
+    if (!added) { toast("没有新增 tag（可能已在列表中）"); return; }
+    input.value = "";
+    state.revLastTags = getEditedTags();
+    renderReverseCategories();
+    toast("已添加 " + added + " 个 tag");
+  }
+
+  function writeReverseTagsTo(target) {
+    var tags = getEditedTags();
+    if (!tags.length) { toast("还没有可写入的 tag"); return; }
+    var text = tags.join(", ");
+    if (target === "img2img") {
+      if ($("i2iPrompt")) $("i2iPrompt").value = text;
+      switchPanel("img2img");
+      toast("已写入图生图描述（未自动提交）");
+      return;
+    }
+    if ($("drawPrompt")) $("drawPrompt").value = text;
+    switchPanel("txt2img");
+    toast("已写入文生图提示词（未自动提交）");
+  }
+
   function loadTagReverseInfo() {
     return apiGet("page/tag-reverse-info").then(function (data) {
       state.revInfo = data || {};
@@ -1282,7 +3884,9 @@
       });
       if (keep) sel.value = keep;
       else if (data.current && data.current !== "wd_reverse_api.json") sel.value = data.current;
-      $("revApiQuery").checked = !!data.enable_api_query;
+      var apiEnable = Object.prototype.hasOwnProperty.call(data, "api_query")
+        ? !!data.api_query : !!data.enable_api_query;
+      $("revApiQuery").checked = apiEnable;
       $("revWorkflowMeta").textContent = (data.items || []).length + " 个工作流 · 超时 " + (data.timeout || 600) + " 秒";
     }).catch(function (e) {
       $("revWorkflowMeta").textContent = e.message || "反推工作流读取失败";
@@ -1293,9 +3897,9 @@
     var box = $("revResult");
     box.textContent = "";
     if (!task) return;
-    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : task.status === "canceled" ? "state-warn" : "state-pending");
+    box.className = "generation-result " + (task.status === "failed" ? "state-error" : task.status === "completed" ? "state-success" : (task.status === "canceled" || task.status === "canceling") ? "state-warn" : "state-pending");
     var text = document.createElement("span");
-    text.textContent = task.message || task.status || "";
+    text.textContent = task.message || CANCEL_STATUS[task.status] || task.status || "";
     box.appendChild(text);
     if (task.status === "completed" && Number.isFinite(Number(task.elapsed))) {
       var meta = document.createElement("span");
@@ -1305,71 +3909,15 @@
     }
   }
 
-  function renderReverseCategories(task) {
-    var card = $("revOutCard");
-    var box = $("revCategories");
-    var categories = (task && task.categories) || [];
-    box.textContent = "";
-    if (!categories.length) {
-      card.hidden = true;
-      $("revCopyAll").disabled = true;
-      return;
-    }
-    card.hidden = false;
-    var total = 0;
-    categories.forEach(function (category) {
-      var tags = category.tags || [];
-      total += tags.length;
-      var wrap = document.createElement("div");
-      wrap.className = "tag-category";
-      var head = document.createElement("div");
-      head.className = "tag-category-head";
-      var name = document.createElement("span");
-      name.className = "tag-category-name";
-      name.textContent = category.label || category.key;
-      var count = document.createElement("span");
-      count.className = "tag-category-count";
-      count.textContent = tags.length + " 个";
-      head.appendChild(name);
-      head.appendChild(count);
-      wrap.appendChild(head);
-      if (!tags.length) {
-        var empty = document.createElement("div");
-        empty.className = "tag-empty";
-        empty.textContent = "（无）";
-        wrap.appendChild(empty);
-      } else {
-        var chips = document.createElement("div");
-        chips.className = "tag-chips";
-        tags.forEach(function (tag) {
-          var chip = document.createElement("button");
-          chip.type = "button";
-          chip.className = "tag-chip";
-          chip.textContent = tag;
-          chip.title = "点击复制";
-          chip.addEventListener("click", function () {
-            var text = String(tag);
-            fallbackCopy(text);
-            chip.classList.add("copied");
-            window.setTimeout(function () { chip.classList.remove("copied"); }, 900);
-          });
-          chips.appendChild(chip);
-        });
-        wrap.appendChild(chips);
-      }
-      box.appendChild(wrap);
-    });
-    $("revOutMeta").textContent = "共 " + total + " 个 tag · " + categories.length + " 个分类";
-    $("revCopyAll").disabled = total === 0;
-  }
-
   function submitTagReverse() {
     if (state.revBusy) return;
     var src = state.revSource;
     if (!src) { toast("请先选择要反推的图片"); return; }
+    var apiQuery = !!$("revApiQuery").checked;
     var payload = {
       workflow: $("revWorkflow").value || "",
-      enable_api_query: $("revApiQuery").checked,
+      api_query: apiQuery,
+      enable_api_query: apiQuery
     };
     if (src.file) payload.file = src.file;
     else payload.image = src.dataUrl;
@@ -1377,15 +3925,26 @@
     state.revBusy = true;
     state.revTaskId = null;
     state.revCancelPending = false;
+    state.revEdit = null;
+    state.revLastTags = [];
+    state.revFilter = "*";
     $("revBtn").disabled = true;
     $("revBtn").textContent = "反推中…";
     syncCancelButton("revCancel", true, false);
     $("revOutCard").hidden = true;
-    $("revCopyAll").disabled = true;
+    if ($("revCategories")) $("revCategories").textContent = "";
+    if ($("revFilterBar")) $("revFilterBar").textContent = "";
+    if ($("revOutMeta")) $("revOutMeta").textContent = "";
+    if ($("revAddTag")) $("revAddTag").value = "";
+    syncReverseActionButtons();
     renderReverseResult({ status: "pending", message: "已提交，正在反推…" });
+    ensureQueuePoll();
     apiPost("page/tag-reverse", payload).then(function (result) {
-      state.revTaskId = result.task_id || null;
-      pollTask(result.task_id, function (task) {
+      var taskId = result && (result.task_id || result.id);
+      if (!taskId) throw new Error((result && result.message) || "服务端未返回任务 ID");
+      state.revTaskId = taskId;
+      state.revCancelPending = false;
+      pollTask(taskId, function (task) {
         if (task.status === "queued" || task.status === "running" || task.status === "generating" || task.status === "canceling") {
           renderReverseResult(task);
           return;
@@ -1398,9 +3957,15 @@
         syncCancelButton("revCancel", false, false);
         renderReverseResult(task);
         if (task.status === "completed") {
-          state.revLastTags = task.tags || [];
-          renderReverseCategories(task);
+          initReverseEditFromTask(task);
+          renderReverseCategories();
+          toast("反推完成，共 " + getEditedTags().length + " 个 tag");
+        } else {
+          state.revEdit = null;
+          state.revLastTags = [];
+          syncReverseActionButtons();
         }
+        stopQueuePollIfIdle();
       });
     }).catch(function (e) {
       state.revBusy = false;
@@ -1410,51 +3975,85 @@
       $("revBtn").textContent = "开始反推";
       syncCancelButton("revCancel", false, false);
       renderReverseResult({ status: "failed", message: e.message || "提交失败" });
+      toast(e.message || "提交失败");
+      syncReverseActionButtons();
+      stopQueuePollIfIdle();
     });
   }
 
   function copyAllReverseTags() {
-    var tags = state.revLastTags || [];
+    var tags = getEditedTags();
     if (!tags.length) { toast("还没有可复制的 tag"); return; }
-    fallbackCopy(tags.join(", "));
-    toast("已复制 " + tags.length + " 个 tag");
+    writeClipboard(tags.join(", "), function () {
+      toast("已复制 " + tags.length + " 个 tag");
+    }, function () {
+      toast("复制失败，请手动选择内容复制");
+    });
   }
 
   /* ---------- 加载 ---------- */
   function loadStatus() {
-    apiGet("page/status").then(renderStatus).catch(function () { renderStatus(null); });
+    return apiGet("page/status").then(function (st) {
+      renderStatus(st);
+      return st;
+    }).catch(function () {
+      renderStatus(null);
+      return null;
+    });
   }
-  function loadWorkflows() {
-    apiGet("page/workflows").then(renderWorkflows).catch(function (e) {
-      $("workflowList").innerHTML = '<div class="empty">加载失败</div>';
+  function loadWorkflows(opts) {
+    var skipDefaults = !!(opts && opts.skipDefaults);
+    return apiGet("page/workflows").then(function (data) {
+      renderWorkflows(data);
+      if (!skipDefaults) maybeLoadGenerationDefaults();
+      return data;
+    }).catch(function (e) {
+      $("workflowList").innerHTML = '<div class="empty">加载失败：' + escapeHtml(e && e.message ? e.message : String(e)) + '</div>';
+      if ($("wfModal") && !$("wfModal").hidden) setWfMessage("工作流列表读取失败：" + (e.message || e), "error");
+      return null;
     });
   }
   function loadAll() {
-    loadStatus();
-    loadWorkflows();
+    // 初始加载：等当前工作流与状态确定后，只发起一次默认参数读取
+    Promise.all([loadStatus(), loadWorkflows({ skipDefaults: true })]).then(function () {
+      loadGenerationDefaults(currentWorkflowName());
+    });
     loadSize();
     loadModels();
     loadLoras();
-    loadHistory();
+    loadHistory().catch(function () {});
     loadTagReverseInfo();
     loadI2iWorkflows().then(function () {
+      loadI2iDefaults(i2iWorkflowValue());
       return loadI2iModels();
     }).then(function () {
       state.i2iLorasLoaded = false;
       return loadI2iLoras();
     });
+    if (state.panel === "queue") ensureQueuePoll();
+  }
+
+  function scheduleHistoryReload() {
+    if (state.filterDebounceTimer) window.clearTimeout(state.filterDebounceTimer);
+    state.filterDebounceTimer = window.setTimeout(function () {
+      state.filterDebounceTimer = null;
+      reloadHistoryFromFilters();
+    }, 260);
   }
 
   /* ---------- 启动 ---------- */
   function bindEvents() {
     $("refreshBtn").addEventListener("click", loadAll);
-    $("moreBtn").addEventListener("click", renderMore);
+    $("moreBtn").addEventListener("click", loadMoreHistory);
     $("closeDrawer").addEventListener("click", closeDrawer);
     $("drawerMask").addEventListener("click", function (e) {
       if (e.target === $("drawerMask")) closeDrawer();
     });
     $("copyPrompt").addEventListener("click", copyPrompt);
     $("deleteImg").addEventListener("click", deleteCurrent);
+    $("dFavorite").addEventListener("click", toggleCurrentFavorite);
+    $("dMeta").addEventListener("click", downloadCurrentMetaPng);
+    $("dRerun").addEventListener("click", rerunCurrent);
     $("sizeRatio").addEventListener("change", applyRatio);
     $("sizeW").addEventListener("input", function () { syncRatio(""); });
     $("sizeH").addEventListener("input", function () { syncRatio(""); });
@@ -1512,6 +4111,7 @@
       var wf = String($("i2iWorkflow").value || "");
       $("i2iWorkflowMeta").textContent = wf ? ("本次使用 " + wf) : "本页不选则跟随当前工作流";
       state.i2iLorasLoaded = false;
+      loadI2iDefaults(wf);
       loadI2iModels(wf);
       loadI2iLoras(wf);
     });
@@ -1521,7 +4121,105 @@
       if (!meta) return;
       meta.textContent = picked ? ("本次使用 " + picked.name) : "不选则用工作流里写好的模型";
     });
+
+    /* 参数表单 */
+    $("genSeedRandom").addEventListener("click", function () { randomSeedFor("gen"); });
+    $("genParamReset").addEventListener("click", function () { resetParamsFor("gen"); });
+    $("i2iSeedRandom").addEventListener("click", function () { randomSeedFor("i2i"); });
+    $("i2iParamReset").addEventListener("click", function () { resetParamsFor("i2i"); });
+
+    /* 历史工具条与抽屉动作 */
+    ["histQ", "histWorkflow", "histModel", "histSource"].forEach(function (id) {
+      $(id).addEventListener("input", scheduleHistoryReload);
+    });
+    ["histWorkflow", "histModel", "histSource"].forEach(function (id) {
+      $(id).addEventListener("change", function () {
+        var combo = historyCombos[id];
+        if (combo && combo.ignoreNextChange) {
+          combo.ignoreNextChange = false;
+          return;
+        }
+        commitHistoryFilterNow();
+      });
+    });
+    bindHistoryCombos();
+    $("histSort").addEventListener("change", reloadHistoryFromFilters);
+    $("histFav").addEventListener("change", reloadHistoryFromFilters);
+    $("histReset").addEventListener("click", resetHistoryFilters);
+    $("histBatchDelete").addEventListener("click", deleteSelectedHistory);
+    $("histExport").addEventListener("click", exportHistoryMetadata);
+
+    /* 队列监控 */
+    $("queueRefresh").addEventListener("click", refreshQueuePanel);
+    $("queueAll").addEventListener("change", function () {
+      if (state.isAdmin !== true) {
+        $("queueAll").checked = false;
+        return;
+      }
+      loadQueue(false);
+    });
+
+    /* 工作流管理弹窗 */
+    $("wfManageBtn").addEventListener("click", openWfModal);
+    $("wfCloseBtn").addEventListener("click", closeWfModal);
+    $("wfValidateBtn").addEventListener("click", validateWorkflowFromForm);
+    $("wfUploadBtn").addEventListener("click", uploadWorkflowFromForm);
+    $("wfJsonFile").addEventListener("change", function () {
+      var input = $("wfJsonFile");
+      var file = input && input.files && input.files[0];
+      if (file) readWfJsonFile(file);
+    });
+    $("wfModal").addEventListener("click", function (e) {
+      if (e.target === $("wfModal")) closeWfModal();
+    });
+
+    /* 反推结果编辑 */
+    $("revAddTagBtn").addEventListener("click", addReverseTagsFromInput);
+    $("revAddTag").addEventListener("keydown", function (e) {
+      if (e.key === "Enter" || e.keyCode === 13) {
+        if (typeof e.preventDefault === "function") e.preventDefault();
+        addReverseTagsFromInput();
+      }
+    });
+    $("revToTxt2img").addEventListener("click", function () { writeReverseTagsTo("txt2img"); });
+    $("revToImg2img").addEventListener("click", function () { writeReverseTagsTo("img2img"); });
+
+    if (typeof document.addEventListener === "function") {
+      document.addEventListener("keydown", function (e) {
+        if (!e || e.key !== "Escape") return;
+        if ($("wfModal") && !$("wfModal").hidden) {
+          closeWfModal();
+          return;
+        }
+        if ($("drawerMask") && !$("drawerMask").hidden) closeDrawer();
+      });
+    }
   }
+
+  window.__test = {
+    renderModels: renderModels,
+    renderGenerationResult: renderGenerationResult,
+    loadHistory: loadHistory,
+    loadModels: loadModels,
+    loadGenerationDefaults: loadGenerationDefaults,
+    collectGenerationParams: collectGenerationParams,
+    buildPreflightGate: buildPreflightGate,
+    renderPreflight: renderPreflight,
+    loadQueue: loadQueue,
+    toggleFavorite: toggleFavorite,
+    exportHistoryMetadata: exportHistoryMetadata,
+    state: state,
+    switchPanel: switchPanel,
+    renderReverseCategories: renderReverseCategories,
+    submitTagReverse: submitTagReverse,
+    submitImg2Img: submitImg2Img,
+    submitGeneration: submitGeneration,
+    setSource: setSource,
+    loadTagReverseInfo: loadTagReverseInfo,
+    loadI2iModels: loadI2iModels,
+    fallbackCopy: fallbackCopy,
+    bindEvents: bindEvents
+  };
 
   function applyTheme(ctx) {
     var dark = !!(ctx && (ctx.isDark || (ctx.theme === "dark")));

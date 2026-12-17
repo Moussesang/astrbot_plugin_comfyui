@@ -83,6 +83,13 @@
         "type": "int",
         "default": 1216,
         "hint": "建议为 8 的倍数，会自动向下取整到 8"
+      },
+      "max_pixels": {
+        "title": "最大总像素预算",
+        "description": "宽×高不得超过该值，避免一次生成占满显存（默认 8,388,608，约 2048×4096 的一半）",
+        "type": "int",
+        "default": 8388608,
+        "hint": "8,388,608 = 2048×4096；调大前先确认显卡/内存承受能力"
       }
     }
   },
@@ -324,6 +331,43 @@
             "default": true
           }
         }
+      },
+      "webui_admin_users": {
+        "title": "WebUI 管理员（Dashboard 用户名）",
+        "description": "拥有 WebUI 队列总览、工作流上传/删除、审计日志等权限的 Dashboard 用户名列表；与 QQ 的 admin_ids 独立",
+        "type": "list",
+        "default": [],
+        "hint": "填写 AstrBot Dashboard 登录用户名，不是 QQ 号"
+      },
+      "webui_allow_users": {
+        "title": "WebUI 允许用户",
+        "description": "允许使用绘图页的 Dashboard 用户名列表；留空表示所有已登录 Dashboard 用户均可使用",
+        "type": "list",
+        "default": []
+      },
+      "webui_audit_enabled": {
+        "title": "记录 WebUI 审计日志",
+        "description": "记录生成提交、取消、工作流管理与删除等操作（不含提示词全文与凭据）",
+        "type": "bool",
+        "default": true
+      },
+      "webui_max_concurrent_per_user": {
+        "title": "每用户同时任务上限",
+        "description": "每个 Dashboard 用户同时排队/执行的任务数",
+        "type": "int",
+        "default": 2
+      },
+      "webui_max_queue_size": {
+        "title": "WebUI 队列总上限",
+        "description": "所有 WebUI 用户同时活跃任务总数上限",
+        "type": "int",
+        "default": 20
+      },
+      "webui_task_ttl_seconds": {
+        "title": "任务记录保留时间",
+        "description": "已完成任务保留在队列面板中的秒数，超时清理；不影响正在执行的任务",
+        "type": "int",
+        "default": 3600
       }
     }
   },
@@ -368,6 +412,54 @@
         "description": "停止等待超时（秒）",
         "type": "int",
         "default": 20
+      },
+      "log_retention_days": {
+        "description": "启动日志保留天数（默认 30 天；仅保留最近一个月的 comfyui_*.log，每次启动自动清理）",
+        "type": "int",
+        "default": 30,
+        "hint": "按日志文件修改时间判断；至少 1 天。仅在启动时清理，不会删除其它文件。"
+      }
+    }
+  },
+  "remote_api": {
+    "description": "远程 ComfyUI 鉴权与连接（本地部署时保持默认即可）",
+    "type": "object",
+    "items": {
+      "api_key": {
+        "title": "API Key",
+        "description": "可选；作为请求头发送给 ComfyUI 或前置网关，不会出现在日志/错误/页面中",
+        "type": "string",
+        "default": ""
+      },
+      "header_name": {
+        "title": "鉴权请求头名称",
+        "description": "默认 Authorization；使用反向代理时可按需改为 X-API-Key 等",
+        "type": "string",
+        "default": "Authorization"
+      },
+      "api_key_prefix": {
+        "title": "API Key 前缀",
+        "description": "默认 \"Bearer \"；如使用 X-API-Key 可留空",
+        "type": "string",
+        "default": "Bearer "
+      },
+      "extra_headers": {
+        "title": "额外请求头",
+        "description": "每行一个 Header: value；同名时覆盖鉴权头；不要在此粘贴敏感凭据到公开仓库",
+        "type": "text",
+        "default": ""
+      },
+      "verify_ssl": {
+        "title": "验证 TLS 证书",
+        "description": "远程 HTTPS 使用自签名证书时关闭；会降低安全性",
+        "type": "bool",
+        "default": true
+      },
+      "request_timeout_seconds": {
+        "title": "请求超时（秒）",
+        "description": "查询队列/状态/上传等短请求的超时时间",
+        "type": "int",
+        "default": 30
       }
     }
   }

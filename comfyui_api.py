@@ -1,33 +1,80 @@
+# -*- coding: utf-8 -*-
+"""ComfyUI HTTP client, workflow graph helpers and generation API (v4.0.0).
+
+This module keeps the legacy public surface (ComfyUI methods and their return
+shapes) while adding graph-based workflow analysis, strict dimension/parameter
+validation, preflight checks, targeted cancellation, remote API auth/TLS and
+BOM-safe JSON handling.
+"""
+
 import asyncio
+import hashlib
 import json
+import math
 import os
 import random
 import re
+import shutil
+import tempfile
 import time
 import uuid
+from collections import deque
 from pathlib import Path
+from urllib.parse import quote, urlencode
 
 import aiohttp
 
 from astrbot.api import logger
 
+try:
+    from .comfyui_graph import (
+        WorkflowGraphAnalyzer,
+        analyze_workflow as analyze_workflow_graph,
+        is_link,
+        _is_sampler_class,
+    )
+except ImportError:  # loaded as a top-level module (tests, scripts)
+    from comfyui_graph import (
+        WorkflowGraphAnalyzer,
+        analyze_workflow as analyze_workflow_graph,
+        is_link,
+        _is_sampler_class,
+    )
+
 
 LORA_MANIFEST_SUFFIX = ".lora.json"
 LORA_CONTEXT_CACHE_SECONDS = 60
 LORA_FILE_EXTENSIONS = {
-    ".safetensors",
-    ".ckpt",
-    ".pt",
-    ".pth",
-    ".bin",
-    ".pt2",
-    ".pkl",
-    ".sft",
+    ".safetensors", ".ckpt", ".pt", ".pth", ".bin", ".pt2", ".pkl", ".sft",
 }
 LORA_CLEAR_DEFAULTS_TOKEN = "!clear_defaults"
 
 # 每个工作流文件保留的备份份数上限（超出按修改时间删最旧）
 WORKFLOW_BACKUP_KEEP = 20
+
+MAX_PROMPT_LENGTH = 4000
+RECENT_ERRORS_LIMIT = 30
+KNOWN_PROMPT_IDS_LIMIT = 500
+DEFAULT_MIN_SIDE = 64
+DEFAULT_MAX_SIDE = 4096
+DEFAULT_MULTIPLE = 8
+DEFAULT_MAX_PIXELS = 8_388_608
+ERROR_TEXT_LIMIT = 500
+
+FALLBACK_SAMPLER_NAMES = (
+    "euler", "euler_ancestral", "euler_ancestral_cfg_pp", "euler_cfg_pp", "heun", "heunpp2",
+    "dpm_2", "dpm_2_ancestral", "lms", "dpm_fast", "dpm_adaptive", "dpmpp_2s_ancestral",
+    "dpmpp_2s_ancestral_cfg_pp", "dpmpp_sde", "dpmpp_sde_gpu", "dpmpp_2m", "dpmpp_2m_cfg_pp",
+    "dpmpp_2m_sde", "dpmpp_2m_sde_gpu", "dpmpp_3m_sde", "dpmpp_3m_sde_gpu", "ddpm", "lcm",
+    "ddim", "uni_pc", "uni_pc_bh2", "gradient_estimation", "gradient_estimation_cfg_pp",
+    "er_sde", "seeds_2", "seeds_3", "sa_solver", "sa_solver_pece", "ipndm", "ipndm_v",
+    "deis", "ddim_cfg_pp", "ddpm_cfg_pp", "lcm_cfg_pp",
+)
+FALLBACK_SCHEDULERS = (
+    "normal", "karras", "exponential", "sgm_uniform", "simple", "ddim_uniform", "beta",
+    "linear_quadratic", "kl_optimal", "align_your_steps", "beta57", "constant", "laplace",
+    "polyexponential", "pixart", "bong_tangent", "sgm_play", "cosine",
+)
 
 _BACKUP_NAME_PATTERNS = (
     re.compile(r"^(?P<stem>.+?)\.model-switch-\d{8}-\d{6}-\d{9}-[0-9a-f]{8}\.json$"),
@@ -45,14 +92,7 @@ def _workflow_backup_stem(name: str):
 
 
 def prune_workflow_backups(backup_dir, keep: int = WORKFLOW_BACKUP_KEEP, stem: str = None) -> list:
-    """按工作流文件分组只保留最近 keep 份备份，返回被删除的文件名列表。
-
-    分组依据是文件名的「所属工作流」部分，大小修改备份
-    （``<stem>.<时间戳>.json``）与模型切换备份
-    （``<stem>.model-switch-<时间戳>-<随机>.json``）计入**同一个预算**，
-    因此每个工作流在磁盘上最多留下 keep 份备份（两类合计），
-    不会因为两种来源各自堆积而突破上限；给了 stem 时只处理该工作流。
-    """
+    """按工作流文件分组只保留最近 keep 份备份，返回被删除的文件名列表。"""
     directory = Path(backup_dir)
     if not directory.is_dir():
         return []
@@ -79,7 +119,11 @@ def prune_workflow_backups(backup_dir, keep: int = WORKFLOW_BACKUP_KEEP, stem: s
     for files in groups.values():
         if len(files) <= keep:
             continue
-        files.sort(key=lambda item: (item.stat().st_mtime_ns, item.name), reverse=True)
+        try:
+            files.sort(key=lambda item: (item.stat().st_mtime_ns, item.name), reverse=True)
+        except OSError as exc:
+            logger.warning(f"[ComfyUI] 整理旧工作流备份失败: {exc}")
+            continue
         for stale in files[keep:]:
             try:
                 stale.unlink()
@@ -91,7 +135,6 @@ def prune_workflow_backups(backup_dir, keep: int = WORKFLOW_BACKUP_KEEP, stem: s
     return removed
 
 
-
 def _normalize_server_address(server_address):
     server_address = (server_address or "").strip()
     if not server_address:
@@ -101,12 +144,118 @@ def _normalize_server_address(server_address):
     return server_address.rstrip("/")
 
 
+def _is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _link_src(value):
+    return str(value[0]) if is_link(value) else None
+
+
+def validate_dimensions(width, height, *, multiple=DEFAULT_MULTIPLE, max_side=DEFAULT_MAX_SIDE,
+                        max_pixels=DEFAULT_MAX_PIXELS):
+    """Validate and align generation dimensions.
+
+    Both None -> (None, None).  Otherwise both must be ints (no bool), requested
+    values within 64..max_side, then floor-aligned to a multiple (never below
+    64 / multiple).  Raises ValueError with a Chinese message on any violation.
+    """
+    if width is None and height is None:
+        return (None, None)
+    if width is None or height is None:
+        raise ValueError("宽度和高度需同时提供（或同时留空）")
+    if isinstance(width, bool) or isinstance(height, bool) or not isinstance(width, int) or not isinstance(height, int):
+        raise ValueError(f"宽高必须为整数：width={width!r}, height={height!r}")
+    try:
+        multiple = int(multiple)
+    except (TypeError, ValueError):
+        multiple = DEFAULT_MULTIPLE
+    if multiple < 1:
+        multiple = DEFAULT_MULTIPLE
+    try:
+        max_side = int(max_side)
+    except (TypeError, ValueError):
+        max_side = DEFAULT_MAX_SIDE
+    if max_side < DEFAULT_MIN_SIDE:
+        max_side = DEFAULT_MIN_SIDE
+    try:
+        max_pixels = int(max_pixels)
+    except (TypeError, ValueError):
+        max_pixels = DEFAULT_MAX_PIXELS
+    if max_pixels < DEFAULT_MIN_SIDE * DEFAULT_MIN_SIDE:
+        max_pixels = DEFAULT_MIN_SIDE * DEFAULT_MIN_SIDE
+    if width < DEFAULT_MIN_SIDE or width > max_side or height < DEFAULT_MIN_SIDE or height > max_side:
+        raise ValueError(f"宽高需在 {DEFAULT_MIN_SIDE}..{max_side} 范围内：{width}x{height}")
+    floor = ((DEFAULT_MIN_SIDE + multiple - 1) // multiple) * multiple
+    if floor < multiple:
+        floor = multiple
+    aligned_w = max(floor, (width // multiple) * multiple)
+    aligned_h = max(floor, (height // multiple) * multiple)
+    if aligned_w > max_side or aligned_h > max_side:
+        raise ValueError(f"对齐后的宽高超出上限 {max_side}：{aligned_w}x{aligned_h}")
+    if aligned_w * aligned_h > max_pixels:
+        raise ValueError(f"尺寸 {aligned_w}x{aligned_h} 超出像素预算 {max_pixels}（总像素过大）")
+    return aligned_w, aligned_h
+
+
+def normalize_generation_params(params):
+    """Validate generation params.  None/{} -> {}; invalid input raises ValueError."""
+    if params is None:
+        return {}
+    if not isinstance(params, dict):
+        raise ValueError("生成参数格式无效：需要对象")
+    if not params:
+        return {}
+    allowed = ("seed", "steps", "cfg", "sampler_name", "scheduler")
+    unknown = sorted(str(k) for k in params.keys() if k not in allowed)
+    if unknown:
+        raise ValueError("不支持的生成参数: " + ", ".join(unknown))
+    result = {}
+    for key in allowed:
+        if key not in params:
+            continue
+        value = params[key]
+        if key == "seed":
+            if value is None:
+                continue
+            if isinstance(value, str):
+                text = value.strip()
+                if text == "" or text.lower() == "random":
+                    continue
+                raise ValueError("seed 必须为 0..9223372036854775807 的整数，留空或 random 表示随机")
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("seed 必须为 0..9223372036854775807 的整数，留空或 random 表示随机")
+            if value < 0 or value > (2 ** 63 - 1):
+                raise ValueError("seed 需在 0..9223372036854775807 范围内")
+            result[key] = value
+        elif key == "steps":
+            if isinstance(value, bool) or not isinstance(value, int):
+                raise ValueError("steps 必须为 1..200 的整数")
+            if value < 1 or value > 200:
+                raise ValueError("steps 需在 1..200 范围内")
+            result[key] = value
+        elif key == "cfg":
+            if isinstance(value, bool) or not _is_number(value):
+                raise ValueError("cfg 必须为 0..50 的有限数值")
+            number = float(value)
+            if not math.isfinite(number) or number < 0.0 or number > 50.0:
+                raise ValueError("cfg 需为 0..50 的有限数值")
+            result[key] = number
+        else:
+            if not isinstance(value, str):
+                raise ValueError(f"{key} 必须为 1..80 个字符的字符串")
+            text = value.strip()
+            if not text or len(text) > 80:
+                raise ValueError(f"{key} 必须为 1..80 个字符的字符串")
+            result[key] = text
+    return result
 
 
 class ComfyUI:
+    _TEXT_INPUT_KEYS = ("text", "opt_text", "string", "text_positive", "positive", "prompt", "wildcard_text")
+
     def __init__(self, config: dict, data_dir: Path = None) -> None:
-        """
-        Initialize the ComfyUI API client.
+        """Initialize the ComfyUI API client.
 
         Args:
             config: plugin config dict
@@ -120,13 +269,22 @@ class ComfyUI:
         else:
             self.url = f"http://{self.server_address}"
 
-        sub_conf = config.get("sub_config", {})
+        sub_conf = config.get("sub_config", {}) or {}
         self.steps = sub_conf.get("steps", 20)
         self.neg_prompt = sub_conf.get("negative_prompt", "")
         self.width = sub_conf.get("width") or None
         self.height = sub_conf.get("height") or None
 
+        self.max_side = DEFAULT_MAX_SIDE
         size_conf = config.get("image_size", {}) or {}
+        if not isinstance(size_conf, dict):
+            size_conf = {}
+        try:
+            self.max_pixels = int(size_conf.get("max_pixels", DEFAULT_MAX_PIXELS) or DEFAULT_MAX_PIXELS)
+        except (TypeError, ValueError):
+            self.max_pixels = DEFAULT_MAX_PIXELS
+        if self.max_pixels < DEFAULT_MIN_SIDE * DEFAULT_MIN_SIDE:
+            self.max_pixels = DEFAULT_MAX_PIXELS
         self.size_override_enabled = bool(size_conf.get("enabled", False))
         try:
             self.size_width = int(size_conf.get("width", 832) or 832)
@@ -136,16 +294,30 @@ class ComfyUI:
             self.size_height = int(size_conf.get("height", 1216) or 1216)
         except (TypeError, ValueError):
             self.size_height = 1216
-        self.size_width = max(64, (self.size_width // 8) * 8)
-        self.size_height = max(64, (self.size_height // 8) * 8)
+        if self.size_override_enabled:
+            try:
+                self.size_width, self.size_height = validate_dimensions(
+                    self.size_width, self.size_height, multiple=DEFAULT_MULTIPLE,
+                    max_side=self.max_side, max_pixels=self.max_pixels,
+                )
+            except ValueError as exc:
+                logger.warning(f"[ComfyUI API] 配置的出图尺寸无效，已关闭尺寸覆盖: {exc}")
+                self.size_override_enabled = False
+                self.size_width = 832
+                self.size_height = 1216
+        else:
+            self.size_width = max(DEFAULT_MIN_SIDE, (self.size_width // 8) * 8)
+            self.size_height = max(DEFAULT_MIN_SIDE, (self.size_height // 8) * 8)
         if self.size_override_enabled:
             self.width, self.height = self.size_width, self.size_height
             logger.info(f"[ComfyUI API] size override enabled: {self.size_width}x{self.size_height}")
 
-        wf_conf = config.get("workflow_settings", {})
+        wf_conf = config.get("workflow_settings", {}) or {}
+        if not isinstance(wf_conf, dict):
+            wf_conf = {}
         self.wf_filename = wf_conf.get("json_file", "workflow_api.json")
         self.input_id = str(wf_conf.get("input_node_id", "6"))
-        self.neg_node_id = str(wf_conf.get("neg_node_id", ""))
+        self.neg_node_id = str(wf_conf.get("neg_node_id", "") or "")
         self.output_id = str(wf_conf.get("output_node_id", "9"))
         self.seed_id = None
         try:
@@ -154,7 +326,11 @@ class ComfyUI:
             self.gen_timeout = 1800
 
         llm_conf = config.get("llm_settings", {}) or {}
+        if not isinstance(llm_conf, dict):
+            llm_conf = {}
         lora_conf = llm_conf.get("lora_control", {}) or {}
+        if not isinstance(lora_conf, dict):
+            lora_conf = {}
         self.lora_control_enabled = bool(lora_conf.get("enabled", False))
         self.inject_lora_catalog = bool(lora_conf.get("inject_catalog_into_system_prompt", True))
         self.inject_selected_lora_hints = bool(lora_conf.get("inject_selected_prompt_hints", True))
@@ -165,13 +341,14 @@ class ComfyUI:
             self.max_lora_count = max(1, int(lora_conf.get("max_lora_count", 4) or 4))
         except (TypeError, ValueError):
             self.max_lora_count = 4
+
         # schema 用 int 百分比（如 50 表示 0.5），兼容直接传小数
         def _to_ratio(value, default):
             try:
                 value = float(value)
             except (TypeError, ValueError):
                 return default
-            if value > 4.0:  # 0~4 是小数强度范围，更大值按百分比解读
+            if value > 4.0:
                 value = value / 100.0
             return value
 
@@ -184,13 +361,11 @@ class ComfyUI:
             self.max_trigger_options_per_lora = max(
                 1, int(lora_conf.get("max_trigger_options_per_lora", 3) or 3)
             )
-        except (TypeError, ValueError):
-            self.max_trigger_options_per_lora = 3
-        try:
             self.trigger_option_preview_length = max(
                 24, int(lora_conf.get("trigger_option_preview_length", 80) or 80)
             )
         except (TypeError, ValueError):
+            self.max_trigger_options_per_lora = 3
             self.trigger_option_preview_length = 80
 
         if data_dir is not None:
@@ -207,9 +382,9 @@ class ComfyUI:
             self.workflow_backup_keep = WORKFLOW_BACKUP_KEEP
 
         tag_conf = config.get("tag_reverse", {}) or {}
-        self.tag_reverse_workflow = str(
-            tag_conf.get("workflow_file") or "wd_reverse_api.json"
-        ).strip()
+        if not isinstance(tag_conf, dict):
+            tag_conf = {}
+        self.tag_reverse_workflow = str(tag_conf.get("workflow_file") or "wd_reverse_api.json").strip()
         self.tag_reverse_enable_api_query = bool(tag_conf.get("enable_api_query", False))
         self.tag_reverse_default_denoise = tag_conf.get("img2img_denoise", 55)
         try:
@@ -224,23 +399,204 @@ class ComfyUI:
         except (TypeError, ValueError):
             self.tag_reverse_timeout = 600
 
+        # remote API config (headers are never logged / echoed)
+        remote_conf = config.get("remote_api", {}) or {}
+        if not isinstance(remote_conf, dict):
+            remote_conf = {}
+        self.remote_api_key = str(remote_conf.get("api_key") or "").strip()
+        self.remote_header_name = str(remote_conf.get("header_name") or "Authorization").strip() or "Authorization"
+        prefix = remote_conf.get("api_key_prefix", None)
+        self.remote_api_key_prefix = "Bearer " if prefix is None else str(prefix)
+        self.remote_extra_headers = self._parse_extra_headers(remote_conf.get("extra_headers", ""))
+        self.remote_verify_ssl = bool(remote_conf.get("verify_ssl", True))
+        try:
+            self.remote_request_timeout = max(1, int(remote_conf.get("request_timeout_seconds", 30) or 30))
+        except (TypeError, ValueError):
+            self.remote_request_timeout = 30
+
+        self._recent_errors = deque(maxlen=RECENT_ERRORS_LIMIT)
+        self._known_prompt_ids = deque(maxlen=KNOWN_PROMPT_IDS_LIMIT)
+
         self._lora_context_cache = None
         self._lora_context_cache_key = None
         self._lora_context_cache_at = 0.0
         self._lora_scan_cache = None
         self._lora_scan_cache_key = None
         self._lora_scan_cache_at = 0.0
-        # 空潜空间候选类是否存在于当前 ComfyUI：按类别名缓存，避免重复探测。
         self._latent_class_cache = {}
 
         logger.info(
             f"[ComfyUI API] loaded | workflow_dir: {self.workflow_dir} | workflow: {self.wf_filename}"
+            f" | remote_headers: {', '.join(sorted(self._remote_headers().keys())) or 'none'}"
+            f" | remote_api_key: {'configured' if self.remote_api_key else 'unset'}"
         )
         if self.lora_scan_roots:
             logger.info(
                 "[ComfyUI API] LoRA scan roots: %s",
                 ", ".join(str(path) for path in self.lora_scan_roots),
             )
+
+    # ------------------------------------------------------------------
+    # remote API / session helpers
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _parse_extra_headers(value):
+        headers = {}
+        items = []
+        if isinstance(value, dict):
+            items = list(value.items())
+        else:
+            for line in str(value or "").splitlines():
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if ":" not in line:
+                    continue
+                name, val = line.split(":", 1)
+                items.append((name, val))
+        for name, val in items:
+            name = str(name).strip()
+            val = str(val).strip()
+            if not name:
+                continue
+            if any(ch in name for ch in "\r\n") or any(ch in val for ch in "\r\n"):
+                continue
+            headers[name] = val
+        return headers
+
+    def _remote_headers(self):
+        headers = {}
+        key = getattr(self, "remote_api_key", "") or ""
+        if key:
+            headers[getattr(self, "remote_header_name", "Authorization") or "Authorization"] = (
+                f"{getattr(self, 'remote_api_key_prefix', 'Bearer ')}{key}"
+            )
+        extra = getattr(self, "remote_extra_headers", None) or {}
+        if isinstance(extra, dict):
+            headers.update(extra)
+        return headers
+
+    def _redact(self, text):
+        out = str(text or "")
+        secrets = []
+        key = getattr(self, "remote_api_key", "") or ""
+        if key:
+            secrets.append(key)
+        extra = getattr(self, "remote_extra_headers", None) or {}
+        if isinstance(extra, dict):
+            for val in extra.values():
+                if isinstance(val, str) and val:
+                    secrets.append(val)
+        for secret in sorted(set(secrets), key=len, reverse=True):
+            if secret and len(secret) >= 3:
+                out = out.replace(secret, "***")
+        out = re.sub(r"(?i)(authorization\s*[:=]\s*)[^\s,;]+", r"\1***", out)
+        out = re.sub(r"(?i)\b(bearer)\s+[A-Za-z0-9._\-]{4,}", r"\1 ***", out)
+        return out
+
+    def _record_error(self, message):
+        text = self._redact(str(message or ""))[:ERROR_TEXT_LIMIT]
+        try:
+            buf = getattr(self, "_recent_errors", None)
+            if buf is None:
+                buf = deque(maxlen=RECENT_ERRORS_LIMIT)
+                self._recent_errors = buf
+            buf.append({"ts": time.time(), "message": text})
+        except Exception:
+            pass
+        try:
+            logger.warning(f"[ComfyUI] {text}")
+        except Exception:
+            pass
+        return text
+
+    def _new_client_session(self, timeout_total=None):
+        kwargs = {}
+        try:
+            kwargs["headers"] = self._remote_headers()
+        except Exception:
+            kwargs["headers"] = {}
+        total = timeout_total if timeout_total is not None else getattr(self, "remote_request_timeout", 30)
+        try:
+            if total:
+                kwargs["timeout"] = aiohttp.ClientTimeout(total=float(total))
+        except Exception:
+            pass
+        try:
+            if not getattr(self, "remote_verify_ssl", True):
+                kwargs["connector"] = aiohttp.TCPConnector(ssl=False)
+        except Exception:
+            pass
+        return aiohttp.ClientSession(**kwargs)
+
+    @staticmethod
+    async def _drain_response(resp):
+        for name in ("read", "text"):
+            fn = getattr(resp, name, None)
+            if fn is None:
+                continue
+            try:
+                await fn()
+                return
+            except Exception:
+                continue
+
+    @staticmethod
+    async def _read_response_body(resp):
+        text = ""
+        fn = getattr(resp, "text", None)
+        if fn is not None:
+            try:
+                got = await fn()
+                if isinstance(got, str):
+                    text = got
+                elif isinstance(got, (bytes, bytearray)):
+                    text = bytes(got).decode("utf-8", "ignore")
+            except Exception:
+                text = ""
+        data = None
+        if text:
+            try:
+                data = json.loads(text)
+            except Exception:
+                data = None
+        if data is None:
+            jf = getattr(resp, "json", None)
+            if jf is not None:
+                try:
+                    data = await jf()
+                except Exception:
+                    data = None
+        if isinstance(data, str):
+            try:
+                data = json.loads(data)
+            except Exception:
+                pass
+        return text, data
+
+    def _auth_header_names(self):
+        try:
+            return sorted(self._remote_headers().keys())
+        except Exception:
+            return []
+
+    def _remember_prompt_id(self, prompt_id):
+        if not prompt_id:
+            return
+        try:
+            dq = getattr(self, "_known_prompt_ids", None)
+            if dq is None:
+                dq = deque(maxlen=KNOWN_PROMPT_IDS_LIMIT)
+                self._known_prompt_ids = dq
+            dq.append(str(prompt_id))
+        except Exception:
+            pass
+
+    def _is_own_prompt_id(self, prompt_id):
+        try:
+            return str(prompt_id) in (getattr(self, "_known_prompt_ids", None) or ())
+        except Exception:
+            return False
 
     def reload_config(self, filename: str, input_id: str = None, output_id: str = None, neg_node_id: str = None):
         """Hot-switch workflow without restarting the plugin."""
@@ -268,18 +624,13 @@ class ComfyUI:
         )
 
     # 同一批模型的不同叫法：过滤候选时互相放行。
-    # MiaoMiao 系把 Anima / Anime 混着命名，而工作流名只会写其中一个。
     _FAMILY_SIBLINGS = {"anime": ("anima",), "anima": ("anime",)}
-
-    # 标记表按「产品线」组织，覆盖常见第三方生态。缺一条只会退化成 unknown，
-    # 而 unknown 是「不过滤」，所以宁可少写也不要写错 —— 误判才会真的藏模型。
     _ANIME_MARKERS = re.compile(
         r"noobai|illustrious|pony|novelai|waifu|anime|(?<![a-z])ani[\s_.-]*[0-9]"
         r"|(?<![a-z])anything(?![a-z])|abyssorange|(?<![a-z])meinamix|(?<![a-z])toonyou"
         r"|counterfeit|bluepencil|(?<![a-z])aam(?![a-z])|orange[\s_.-]*mix"
     )
     _KREA2_MARKERS = re.compile(r"krea[\s_.-]*2")
-    # 其余产品线：靠名字前缀或目录名就能稳定区分，不按画风细分。
     _BRAND_MARKERS = (
         ("flux", re.compile(r"(?<![a-z])flux(?:[\s_.-]*1)?(?![a-z])")),
         ("sd15", re.compile(r"(?<![a-z])sd[\s_.-]*1(?:[\s_.-]*5)?(?![0-9a-z])|v1-[0-9]-pruned")),
@@ -296,24 +647,17 @@ class ComfyUI:
 
     @staticmethod
     def _model_top_dir(value: str) -> str:
-        """取模型相对路径的第一层目录；平铺在模型根目录时返回空串。"""
         parts = [part for part in str(value or "").replace("\\", "/").split("/") if part]
         return parts[0].casefold() if len(parts) > 1 else ""
 
     @staticmethod
     def _model_family(value: str) -> str:
-        """按工作流/模型名称中的显式标记估算家族；不替代模型元数据验证。"""
         text = str(value or "").replace("\\", "/").casefold()
-        # anima 是 MiaoMiao 系的专属叫法，先认，避免被下面的 anime 规则吞掉。
         if "anima" in text:
             return "anima"
         has_anime = bool(ComfyUI._ANIME_MARKERS.search(text))
         has_krea2 = bool(ComfyUI._KREA2_MARKERS.search(text))
         if has_anime and has_krea2:
-            # 「Krea2 是产品线，Anime/Anything 只是画风」：两者同时出现时按出现位置判主次，
-            # 谁写在前面谁说了算。模型名里产品线总在前（Krea2-krea2Anime_v15.safetensors），
-            # 工作流名两种习惯都有：Krea2-Anything2Real-V3_api.json 产品线在前，
-            # Anime_Krea2_workflow.json 老习惯把画风写在前面 —— 不能一律按扩展名猜。
             if not text.endswith(".json"):
                 return "krea2"
             anime_at = ComfyUI._ANIME_MARKERS.search(text)
@@ -378,60 +722,55 @@ class ComfyUI:
             input_key, model_type = spec
             inputs = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
             current = str(inputs.get(input_key, "") or "")
-            # workflow 名称是唯一可靠的家族信号：名字看不出来时宁可不过滤，
-            # 也不要拿当前 checkpoint 的名字回退，否则会把其它家族的候选整片隐藏。
             family = self._model_family(self._workflow_label(workflow_file))
+            meta = node.get("_meta") if isinstance(node.get("_meta"), dict) else {}
             raw_loaders.append({
                 "node_id": str(node_id), "class_type": node.get("class_type"),
-                "title": str((node.get("_meta") or {}).get("title") or f"{model_type}加载器"),
+                "title": str(meta.get("title") or f"{model_type}加载器"),
                 "model_type": model_type, "input_key": input_key,
                 "current": current, "family": family or "unknown",
             })
+
         def _sort_key(item):
             value = item["node_id"]
             return (0, int(value)) if value.isdigit() else (1, value)
+
         raw_loaders.sort(key=_sort_key)
         if not raw_loaders:
             return {"error": "当前工作流没有受支持的 UNet/Checkpoint 加载器节点", "loaders": []}
 
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+        try:
+            session_cm = self._new_client_session(timeout_total=20)
+        except Exception as exc:
             for loader in raw_loaders:
-                url = f"{self.url}/object_info/{loader['class_type']}"
+                loader["error"] = f"读取模型列表失败：{exc}"
+                loader["options"] = []
+            return {"workflow": self._workflow_label(workflow_file), "loaders": raw_loaders}
+        async with session_cm as session:
+            for loader in raw_loaders:
+                url = f"{self.url}/object_info/{quote(str(loader['class_type']))}"
                 try:
                     async with session.get(url) as response:
-                        if response.status != 200:
-                            loader["error"] = f"ComfyUI 返回 HTTP {response.status}"
+                        if getattr(response, "status", 0) != 200:
+                            loader["error"] = f"ComfyUI 返回 HTTP {getattr(response, 'status', '?')}"
                             loader["options"] = []
                             continue
-                        info = await response.json(content_type=None)
-                    node_info = info.get(loader["class_type"], info) if isinstance(info, dict) else {}
-                    inputs = node_info.get("input", {}) if isinstance(node_info, dict) else {}
-                    fields = {}
-                    for section in ("required", "optional"):
-                        value = inputs.get(section, {}) if isinstance(inputs, dict) else {}
-                        if isinstance(value, dict):
-                            fields.update(value)
-                    field_value = fields.get(loader["input_key"])
-                    choices = field_value[0] if isinstance(field_value, (list, tuple)) and field_value else []
-                    options = [str(value) for value in choices if isinstance(value, str)] if isinstance(choices, (list, tuple)) else []
+                        _, info = await self._read_response_body(response)
+                    choices = self._object_info_choices(info, loader["class_type"], loader["input_key"])
+                    options = list(choices)
                     current = loader["current"]
                     if current and current not in options:
                         options.insert(0, current)
                     family = loader["family"]
                     if family == "unknown":
-                        # 陌生命名（别人家的工作流）：一个候选都不隐藏，只把与当前模型
-                        # 同目录的排到最前面 —— 目录结构比文件名更可靠，也不会误伤。
                         accepted = None
                         filtered = list(options)
                         current_dir = self._model_top_dir(current)
                         if current_dir:
-                            filtered.sort(
-                                key=lambda name: 0 if self._model_top_dir(name) == current_dir else 1
-                            )
+                            filtered.sort(key=lambda name: 0 if self._model_top_dir(name) == current_dir else 1)
                     else:
                         accepted = {family} | set(self._FAMILY_SIBLINGS.get(family, ()))
                         filtered = [name for name in options if self._model_family(name) in accepted]
-                        # Keep an unclassified current selection visible as a selectable fallback.
                         if current and current not in filtered and self._model_family(current) == "unknown":
                             filtered.insert(0, current)
                     loader["options"] = filtered
@@ -440,10 +779,28 @@ class ComfyUI:
                     loader["family_group"] = sorted(accepted) if accepted else []
                     loader["unknown_count"] = sum(1 for name in options if self._model_family(name) == "unknown")
                     loader["excluded_count"] = len(options) - len(filtered)
+                    loader["remote_choices"] = choices
                 except Exception as exc:
                     loader["error"] = f"读取模型列表失败：{exc}"
                     loader["options"] = []
         return {"workflow": self._workflow_label(workflow_file), "loaders": raw_loaders}
+
+    @staticmethod
+    def _object_info_choices(data, class_type, field_key):
+        info = data.get(class_type, data) if isinstance(data, dict) else {}
+        if not isinstance(info, dict):
+            info = {}
+        inputs = info.get("input", {}) if isinstance(info.get("input"), dict) else {}
+        fields = {}
+        for section in ("required", "optional"):
+            value = inputs.get(section, {}) if isinstance(inputs, dict) else {}
+            if isinstance(value, dict):
+                fields.update(value)
+        field_value = fields.get(field_key)
+        choices = field_value[0] if isinstance(field_value, (list, tuple)) and field_value else []
+        if isinstance(choices, (list, tuple)):
+            return [str(value) for value in choices if isinstance(value, str)]
+        return []
 
     @classmethod
     def _apply_model_override(cls, workflow: dict, override: dict) -> None:
@@ -486,6 +843,8 @@ class ComfyUI:
         if model_name not in loader.get("options", []):
             return False, "该模型不在当前工作流的兼容候选列表中；请重新查看 /comfy_model list"
         temporary = None
+        backup = None
+        backed_up = False
         try:
             workflow_root = self.workflow_dir.resolve(strict=True)
             workflow_path = self.workflow_path.resolve(strict=True)
@@ -494,14 +853,14 @@ class ComfyUI:
             workflow = self._load_workflow()
             node = workflow.get(str(loader_node_id))
             if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
-                return False, "加载器节点结构已变化，请重新查看模型列表"
+                return False, "加载器节点结构已变化；请重新查看模型列表"
             node["inputs"][loader["input_key"]] = model_name
             backup_dir = workflow_root / "workflow_backups"
             backup_dir.mkdir(parents=True, exist_ok=True)
             stamp = time.strftime("%Y%m%d-%H%M%S") + f"-{time.time_ns() % 1_000_000_000:09d}"
             backup = backup_dir / f"{workflow_path.stem}.model-switch-{stamp}-{uuid.uuid4().hex[:8]}.json"
-            import shutil
             shutil.copy2(workflow_path, backup)
+            backed_up = True
             prune_workflow_backups(
                 backup_dir,
                 getattr(self, "workflow_backup_keep", WORKFLOW_BACKUP_KEEP),
@@ -512,14 +871,26 @@ class ComfyUI:
                 json.dump(workflow, stream, ensure_ascii=False, indent=2)
                 stream.write("\n")
             os.replace(temporary, workflow_path)
+            backed_up = False
             self._clear_lora_caches()
             return True, f"已切换 {loader['model_type']} 节点 {loader['node_id']} 为 {model_name}；原工作流备份：{backup.name}"
         except Exception as exc:
+            if backed_up and backup is not None:
+                try:
+                    shutil.copy2(backup, self.workflow_path)
+                except Exception as rollback_exc:
+                    logger.warning(f"[ComfyUI] 模型切换失败且回滚备份失败: {rollback_exc}")
             return False, f"保存模型选择失败：{exc}"
         finally:
             if temporary is not None and temporary.exists():
-                temporary.unlink(missing_ok=True)
+                try:
+                    temporary.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
+    # ------------------------------------------------------------------
+    # LoRA catalog / manifest / selection helpers
+    # ------------------------------------------------------------------
     @staticmethod
     def _parse_lora_scan_roots(value) -> list:
         if isinstance(value, (list, tuple, set)):
@@ -598,14 +969,25 @@ class ComfyUI:
 
     @staticmethod
     def _read_json_file(path: Path):
-        for encoding in ("utf-8", "utf-8-sig"):
+        """Read a JSON file, tolerating a UTF-8 BOM (utf-8-sig first)."""
+        last_error = None
+        for encoding in ("utf-8-sig", "utf-8"):
             try:
                 with open(path, "r", encoding=encoding) as f:
                     return json.load(f)
-            except UnicodeError:
+            except (UnicodeError, json.JSONDecodeError) as exc:
+                last_error = exc
+                continue
+            except ValueError as exc:
+                last_error = exc
                 continue
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
-            return json.load(f)
+            try:
+                return json.load(f)
+            except json.JSONDecodeError:
+                if last_error is not None:
+                    raise last_error
+                raise
 
     @staticmethod
     def _trim_preview_text(value: str, max_length: int) -> str:
@@ -626,7 +1008,6 @@ class ComfyUI:
         text = re.sub(r"\s+", " ", str(value or "").strip()).strip(",; ")
         if not text:
             return []
-
         quoted_segments = self._extract_quoted_segments(text)
         if quoted_segments:
             return quoted_segments
@@ -639,7 +1020,6 @@ class ComfyUI:
             pieces = re.split(r"[,;\n，；]+", str(raw or ""))
             if len(pieces) <= 1:
                 pieces = [str(raw or "")]
-
             for piece in pieces:
                 text = re.sub(r"\s+", " ", str(piece or "").strip()).strip(",; ")
                 normalized = self._normalize_prompt_token(text)
@@ -650,20 +1030,21 @@ class ComfyUI:
         return expanded
 
     def _iter_lora_lookup_keys(self, entry: dict):
+        if not isinstance(entry, dict):
+            return
         raw_values = [
             entry.get("display_name"),
             entry.get("name"),
             entry.get("workflow_name"),
             entry.get("loader_name"),
             entry.get("model_name"),
-        ] + list(entry.get("aliases", []))
+        ] + list(entry.get("aliases", []) or [])
 
         seen = set()
         for raw in raw_values:
             text = str(raw or "").strip()
             if not text:
                 continue
-
             variants = {text, text.replace("\\", "/")}
             try:
                 path_like = Path(text.replace("\\", "/"))
@@ -671,7 +1052,6 @@ class ComfyUI:
                 variants.add(path_like.stem)
             except Exception:
                 pass
-
             for variant in variants:
                 normalized = self._normalize_lora_key(variant)
                 if not normalized or normalized in seen:
@@ -720,12 +1100,10 @@ class ComfyUI:
         if not base.get("display_name") and incoming.get("display_name"):
             base["display_name"] = incoming["display_name"]
             base["name"] = incoming["display_name"]
-
         if incoming.get("workflow_name") and not base.get("workflow_name"):
             base["workflow_name"] = incoming["workflow_name"]
         if incoming.get("loader_name") and not base.get("loader_name"):
             base["loader_name"] = incoming["loader_name"]
-
         if incoming.get("default_active"):
             base["default_active"] = True
         if incoming.get("default_strength") not in (None, ""):
@@ -736,15 +1114,13 @@ class ComfyUI:
             base["default_clip_strength"] = self._coerce_lora_strength(
                 incoming.get("default_clip_strength"), base.get("default_clip_strength", 1.0)
             )
-
         for field in ("aliases", "trigger_words", "prompt_hints", "trigger_options", "source_nodes", "tags"):
             merged = [
                 str(item).strip()
-                for item in list(base.get(field, [])) + list(incoming.get(field, []))
+                for item in list(base.get(field, []) or []) + list(incoming.get(field, []) or [])
                 if str(item).strip()
             ]
             base[field] = list(dict.fromkeys(merged))
-
         if incoming.get("description") and not base.get("description"):
             base["description"] = str(incoming["description"]).strip()
         if incoming.get("model_name") and not base.get("model_name"):
@@ -753,7 +1129,6 @@ class ComfyUI:
             base["base_model"] = str(incoming["base_model"]).strip()
         if incoming.get("is_style_lora"):
             base["is_style_lora"] = True
-
         return base
 
     def _get_lora_manifest_path(self, workflow_file: str = None) -> Path:
@@ -762,6 +1137,8 @@ class ComfyUI:
 
     def _find_lora_loader_nodes(self, workflow: dict):
         nodes = []
+        if not isinstance(workflow, dict):
+            return nodes
         for node_id, node_data in workflow.items():
             if not isinstance(node_data, dict):
                 continue
@@ -774,15 +1151,12 @@ class ComfyUI:
             entries = loras.get("__value__")
             if not isinstance(entries, list):
                 continue
-            if not any(isinstance(item, dict) and str(item.get("name", "")).strip() for item in entries):
-                continue
             nodes.append((str(node_id), node_data))
         return nodes
 
     def _extract_lora_catalog(self, workflow: dict):
         catalog = {}
         loader_node_ids = []
-
         for node_id, node_data in self._find_lora_loader_nodes(workflow):
             loader_node_ids.append(node_id)
             entries = node_data.get("inputs", {}).get("loras", {}).get("__value__", [])
@@ -792,7 +1166,6 @@ class ComfyUI:
                 name = str(item.get("name", "")).strip()
                 if not name:
                     continue
-
                 entry = catalog.setdefault(
                     name,
                     self._build_lora_entry(
@@ -805,39 +1178,42 @@ class ComfyUI:
                         default_active=bool(item.get("active", False)),
                     ),
                 )
-
                 if item.get("active"):
                     entry["default_active"] = True
                 if node_id not in entry["source_nodes"]:
                     entry["source_nodes"].append(node_id)
-
         return {"catalog": catalog, "loader_node_ids": loader_node_ids}
 
-    def _load_lora_manifest(self) -> dict:
-        path = self._get_lora_manifest_path()
+    def _load_lora_manifest(self, workflow_file: str = None) -> dict:
+        try:
+            path = self._get_lora_manifest_path(workflow_file)
+        except ValueError as exc:
+            logger.warning(f"[ComfyUI] invalid workflow file for LoRA sidecar: {exc}")
+            return {}
         if not path.exists():
             return {}
-
         try:
             data = self._read_json_file(path)
         except Exception as e:
             logger.warning(f"[ComfyUI] failed to load LoRA sidecar {path.name}: {e}")
             return {}
-
         if not isinstance(data, dict):
             return {}
-
         loras = data.get("loras", data)
         return loras if isinstance(loras, dict) else {}
 
     def _extract_metadata_trigger_options(self, metadata: dict) -> list:
-        civitai = metadata.get("civitai", {}) or {}
+        civitai = metadata.get("civitai", {}) if isinstance(metadata, dict) else {}
+        if not isinstance(civitai, dict):
+            civitai = {}
         raw_values = civitai.get("trainedWords", []) or []
-
+        if isinstance(raw_values, str):
+            raw_values = [raw_values]
+        if not isinstance(raw_values, (list, tuple)):
+            raw_values = []
         options = []
         for raw in raw_values:
             options.extend(self._split_trigger_options(raw))
-
         cleaned = []
         seen = set()
         for item in options:
@@ -856,11 +1232,16 @@ class ComfyUI:
         except OSError:
             return -1.0
 
+    @staticmethod
+    def _safe_stat_key(path):
+        try:
+            st = os.stat(path)
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return None
+
     def _scan_lora_catalog(self) -> list:
-        # 缓存 key 加入各扫描根目录的 mtime：目录内容变动时自动失效重扫
-        cache_key = tuple(
-            (str(path), self._safe_root_mtime(path)) for path in self.lora_scan_roots
-        )
+        cache_key = tuple((str(path), self._safe_root_mtime(path)) for path in self.lora_scan_roots)
         now = time.monotonic()
         if (
             self._lora_scan_cache_key == cache_key
@@ -868,48 +1249,51 @@ class ComfyUI:
             and now - self._lora_scan_cache_at < LORA_CONTEXT_CACHE_SECONDS
         ):
             return self._lora_scan_cache
-
         entries = []
         seen_files = set()
-
         for root in self.lora_scan_roots:
             if not root.exists() or not root.is_dir():
                 logger.warning(f"[ComfyUI] LoRA scan root does not exist: {root}")
                 continue
-
             for path in root.rglob("*"):
-                if not path.is_file() or path.suffix.lower() not in LORA_FILE_EXTENSIONS:
+                try:
+                    if not path.is_file() or path.suffix.lower() not in LORA_FILE_EXTENSIONS:
+                        continue
+                    resolved_path = os.path.normcase(str(path.resolve()))
+                except OSError:
                     continue
-
-                resolved_path = os.path.normcase(str(path.resolve()))
                 if resolved_path in seen_files:
                     continue
                 seen_files.add(resolved_path)
-
                 try:
                     loader_name = path.relative_to(root).as_posix()
                 except ValueError:
                     loader_name = path.name
-
                 metadata_path = path.with_suffix(".metadata.json")
                 metadata = {}
                 if metadata_path.exists():
                     try:
-                        metadata = self._read_json_file(metadata_path)
+                        loaded = self._read_json_file(metadata_path)
+                        metadata = loaded if isinstance(loaded, dict) else {}
                     except Exception as e:
                         logger.warning(f"[ComfyUI] failed to read metadata {metadata_path.name}: {e}")
                         metadata = {}
-
                 file_name = str(metadata.get("file_name") or path.stem).strip() or path.stem
                 model_name = str(metadata.get("model_name") or "").strip()
                 notes = str(metadata.get("notes") or "").strip()
                 base_model = str(metadata.get("base_model") or "").strip()
                 civitai = metadata.get("civitai", {}) or {}
+                if not isinstance(civitai, dict):
+                    civitai = {}
                 civitai_model = civitai.get("model", {}) or {}
+                if not isinstance(civitai_model, dict):
+                    civitai_model = {}
                 tag_values = []
                 for source in (metadata.get("tags", []), civitai_model.get("tags", [])):
-                    tag_values.extend(str(item).strip() for item in source if str(item).strip())
-
+                    if isinstance(source, (list, tuple)):
+                        tag_values.extend(str(item).strip() for item in source if str(item).strip())
+                    elif isinstance(source, str) and source.strip():
+                        tag_values.append(source.strip())
                 description = notes or model_name or str(civitai_model.get("name") or "").strip()
                 trigger_options = self._extract_metadata_trigger_options(metadata)
                 aliases = [path.stem]
@@ -917,7 +1301,6 @@ class ComfyUI:
                     aliases.append(model_name)
                 if loader_name and loader_name not in aliases:
                     aliases.append(loader_name)
-
                 tag_text = {self._normalize_prompt_token(tag) for tag in tag_values}
                 entry = self._build_lora_entry(file_name, loader_name=loader_name)
                 entry["aliases"] = list(dict.fromkeys(alias for alias in aliases if alias))
@@ -928,7 +1311,6 @@ class ComfyUI:
                 entry["trigger_options"] = trigger_options
                 entry["is_style_lora"] = "style" in tag_text or self._normalize_prompt_token(model_name).endswith("/ style")
                 entries.append(entry)
-
         self._lora_scan_cache = entries
         self._lora_scan_cache_key = cache_key
         self._lora_scan_cache_at = now
@@ -937,18 +1319,16 @@ class ComfyUI:
     def _merge_scanned_lora_catalog(self, catalog: dict):
         if not self.lora_scan_roots:
             return catalog
-
         lookup = self._build_lora_lookup(catalog)
-
         for entry in self._scan_lora_catalog():
             matched_key = None
             for normalized in self._iter_lora_lookup_keys(entry):
                 matched_key = lookup.get(normalized)
                 if matched_key:
                     break
-
             if matched_key:
                 self._merge_lora_entry(catalog[matched_key], entry)
+                unique_key = matched_key
             else:
                 unique_key = entry.get("loader_name") or entry.get("display_name")
                 suffix = 1
@@ -956,27 +1336,21 @@ class ComfyUI:
                     suffix += 1
                     unique_key = f"{entry.get('loader_name') or entry.get('display_name')}#{suffix}"
                 catalog[unique_key] = entry
-
-            # P3a 增量维护 lookup：只登记本条 entry 的别名，避免每条全量重建 O(n^2)。
             for normalized in self._iter_lora_lookup_keys(entry):
-                lookup.setdefault(normalized, matched_key or unique_key)
-
+                lookup.setdefault(normalized, unique_key)
         return catalog
 
-    def _apply_manifest_metadata(self, catalog: dict):
-        manifest = self._load_lora_manifest()
+    def _apply_manifest_metadata(self, catalog: dict, workflow_file: str = None):
+        manifest = self._load_lora_manifest(workflow_file)
         if not manifest:
             return catalog
-
         lookup = self._build_lora_lookup(catalog)
         for raw_name, meta in manifest.items():
             if not isinstance(meta, dict):
                 continue
-
             name = str(raw_name).strip()
             if not name:
                 continue
-
             matched_key = lookup.get(self._normalize_lora_key(name))
             if matched_key:
                 entry = catalog[matched_key]
@@ -985,22 +1359,9 @@ class ComfyUI:
                 catalog[name] = entry
                 matched_key = name
 
-            aliases = [
-                str(alias).strip()
-                for alias in meta.get("aliases", [])
-                if str(alias).strip()
-            ]
-            trigger_words = [
-                str(word).strip()
-                for word in meta.get("trigger_words", [])
-                if str(word).strip()
-            ]
-            prompt_hints = [
-                str(word).strip()
-                for word in meta.get("prompt_hints", [])
-                if str(word).strip()
-            ]
-
+            aliases = [str(alias).strip() for alias in meta.get("aliases", []) if str(alias).strip()]
+            trigger_words = [str(word).strip() for word in meta.get("trigger_words", []) if str(word).strip()]
+            prompt_hints = [str(word).strip() for word in meta.get("prompt_hints", []) if str(word).strip()]
             incoming = self._build_lora_entry(
                 entry.get("display_name") or name,
                 workflow_name=entry.get("workflow_name", ""),
@@ -1019,47 +1380,79 @@ class ComfyUI:
             incoming["prompt_hints"] = prompt_hints
             incoming["trigger_options"] = trigger_words
             self._merge_lora_entry(entry, incoming)
-            # P3a 增量维护 lookup：合并可能引入新别名，只登记 incoming 的别名。
             for normalized in self._iter_lora_lookup_keys(incoming):
                 lookup.setdefault(normalized, matched_key)
-
         return catalog
 
     def get_lora_runtime_context(self, workflow_file: str = None) -> dict:
+        empty = {
+            "supported": False,
+            "catalog": {},
+            "loader_node_ids": [],
+            "manifest_path": "",
+            "scan_roots": [],
+            "default_active_loras": [],
+        }
+        try:
+            wf_path = self._resolve_workflow_path(workflow_file)
+        except ValueError as exc:
+            logger.warning(f"[ComfyUI] invalid workflow file for LoRA context: {exc}")
+            out = dict(empty)
+            out["error"] = str(exc)
+            return out
+        try:
+            manifest_path = self._get_lora_manifest_path(workflow_file)
+        except Exception:
+            manifest_path = wf_path.parent / f"{wf_path.stem}{LORA_MANIFEST_SUFFIX}"
+        scan_root_parts = tuple(
+            (str(path), self._safe_root_mtime(path)) for path in getattr(self, "lora_scan_roots", []) or []
+        )
         cache_key = (
-            str(self._resolve_workflow_path(workflow_file)),
-            tuple(str(path) for path in self.lora_scan_roots),
+            str(wf_path),
+            self._safe_stat_key(wf_path),
+            str(manifest_path),
+            self._safe_stat_key(manifest_path),
+            scan_root_parts,
         )
         now = time.monotonic()
+        cached_key = getattr(self, "_lora_context_cache_key", None)
+        cached_ctx = getattr(self, "_lora_context_cache", None)
+        cached_at = getattr(self, "_lora_context_cache_at", 0.0) or 0.0
         if (
-            self._lora_context_cache_key == cache_key
-            and self._lora_context_cache is not None
-            and now - self._lora_context_cache_at < LORA_CONTEXT_CACHE_SECONDS
+            cached_key == cache_key
+            and cached_ctx is not None
+            and now - cached_at < LORA_CONTEXT_CACHE_SECONDS
         ):
-            return self._lora_context_cache
-
+            return cached_ctx
         try:
             workflow = self._load_workflow(workflow_file)
         except Exception as e:
             logger.warning(f"[ComfyUI] failed to read workflow for LoRA context: {e}")
-            return {
-                "supported": False,
-                "catalog": {},
-                "loader_node_ids": [],
-                "manifest_path": str(self._get_lora_manifest_path(workflow_file)),
-            }
+            out = dict(empty)
+            out["manifest_path"] = str(manifest_path)
+            out["scan_roots"] = [str(path) for path in getattr(self, "lora_scan_roots", []) or []]
+            return out
 
-        extracted = self._extract_lora_catalog(workflow)
-        catalog = extracted["catalog"]
-        self._merge_scanned_lora_catalog(catalog)
-        self._apply_manifest_metadata(catalog)
-
+        try:
+            extracted = self._extract_lora_catalog(workflow)
+            catalog = extracted["catalog"]
+            self._merge_scanned_lora_catalog(catalog)
+            try:
+                self._apply_manifest_metadata(catalog, workflow_file)
+            except TypeError:
+                # 兼容旧版/子类覆写的单参数 _apply_manifest_metadata
+                self._apply_manifest_metadata(catalog)
+        except Exception as processing_error:
+            logger.warning(f"[ComfyUI] failed to build LoRA context: {processing_error}")
+            out = dict(empty)
+            out["manifest_path"] = str(manifest_path)
+            out["scan_roots"] = [str(path) for path in getattr(self, "lora_scan_roots", []) or []]
+            return out
         for entry in catalog.values():
             entry["default_strength"] = self._coerce_lora_strength(entry.get("default_strength"), 1.0)
             entry["default_clip_strength"] = self._coerce_lora_strength(
                 entry.get("default_clip_strength"), entry["default_strength"]
             )
-
         sorted_items = sorted(
             catalog.items(),
             key=lambda item: (
@@ -1069,13 +1462,12 @@ class ComfyUI:
         )
         sorted_catalog = {key: value for key, value in sorted_items}
         default_active_loras = [entry for entry in sorted_catalog.values() if entry.get("default_active")]
-
         context = {
             "supported": bool(extracted["loader_node_ids"]),
             "catalog": sorted_catalog,
             "loader_node_ids": extracted["loader_node_ids"],
-            "manifest_path": str(self._get_lora_manifest_path(workflow_file)),
-            "scan_roots": [str(path) for path in self.lora_scan_roots],
+            "manifest_path": str(manifest_path),
+            "scan_roots": [str(path) for path in getattr(self, "lora_scan_roots", []) or []],
             "default_active_loras": default_active_loras,
         }
         self._lora_context_cache = context
@@ -1086,12 +1478,10 @@ class ComfyUI:
     def get_lora_prompt_appendix(self) -> str:
         if not (self.lora_control_enabled and self.inject_lora_catalog):
             return ""
-
         context = self.get_lora_runtime_context()
         catalog = context.get("catalog", {})
         if not context.get("supported") or not catalog:
             return ""
-
         default_loras = context.get("default_active_loras", [])
         lines = [
             "--------------------------------------------------",
@@ -1099,21 +1489,20 @@ class ComfyUI:
             "--------------------------------------------------",
             "",
             "当前工作流支持 LoRA 堆联动。",
-            "如果当前画面确实需要特定 LoRA，请在对应的 `<pic prompt=\"...\">` 之前额外输出一个标签：",
-            "`<lora picks=\"LoRA名:强度@触发词序号, 另一个LoRA名:强度:clip强度@1+2\">`",
+            "如果当前画面确实需要特定 LoRA，请在对应的 <pic prompt=\"...\"> 之前额外输出一个标签：",
+            "<lora picks=\"LoRA名:强度@触发词序号, 另一个LoRA名:强度:clip强度@1+2\">",
             "",
-            f"规则：最多选择 {self.max_lora_count} 个；只能从下面清单里挑；不需要时不要输出 `<lora picks>`。",
-            f"如果想只在本次图片里禁用工作流默认 LoRA，请输出：`<lora picks=\"{LORA_CLEAR_DEFAULTS_TOKEN}\">`。",
-            f"如果想禁用默认 LoRA 后改用别的 LoRA，请输出：`<lora picks=\"{LORA_CLEAR_DEFAULTS_TOKEN}, LoRA名:0.8@1\">`。",
-            "这里的 `@1`、`@1+2` 表示使用该 LoRA 下方列出来的第 1 个或第 1+2 个触发词候选。",
+            f"规则：最多选择 {self.max_lora_count} 个；只能从下面清单里挑；不需要时不要输出 <lora picks>。",
+            f"如果想只在本次图片里禁用工作流默认 LoRA，请输出：<lora picks=\"{LORA_CLEAR_DEFAULTS_TOKEN}\">。",
+            f"如果想禁用默认 LoRA 后改用别的 LoRA，请输出：<lora picks=\"{LORA_CLEAR_DEFAULTS_TOKEN}, LoRA名:0.8@1\">。",
+            "这里的 @1、@1+2 表示使用该 LoRA 下方列出来的第 1 个或第 1+2 个触发词候选。",
             "如果某个 LoRA 没有触发词候选，就把它视为全局风格 LoRA，直接选 LoRA 本体即可。",
-            "重点规则：只要你写了 `@序号`，就表示系统会自动把该编号对应的触发词注入最终 prompt。",
-            "因此，`<pic prompt>` 里不要再手动复述同一组触发词，不要把角色名、发色、服装、固定特征整段再写一遍。",
-            "选择了 `@序号` 后，`<pic prompt>` 只写额外画面需求，例如构图、动作、表情、镜头、环境、光照、氛围。",
+            "重点规则：只要你写了 @序号，就表示系统会自动把该编号对应的触发词注入最终 prompt。",
+            "因此，<pic prompt> 里不要再手动复述同一组触发词，不要把角色名、发色、服装、固定特征整段再写一遍。",
+            "选择了 @序号 后，<pic prompt> 只写额外画面需求，例如构图、动作、表情、镜头、环境、光照、氛围。",
             "只有在触发词没有覆盖到某个关键信息时，才额外补少量缺失 tags；不要原样照抄触发词全文。",
             "",
         ]
-
         if default_loras:
             lines.append("当前工作流默认启用的 LoRA：")
             for entry in default_loras:
@@ -1124,7 +1513,6 @@ class ComfyUI:
                 lines.append(f"- {entry['display_name']} | default_on={strength_text}/{clip_text}")
         else:
             lines.append("当前工作流默认启用的 LoRA：无")
-
         lines.extend(["", "当前可用 LoRA 清单："])
         for entry in catalog.values():
             strength_text = self._format_lora_strength(entry.get("default_strength", 1.0))
@@ -1142,7 +1530,6 @@ class ComfyUI:
                 f"[{idx}] {self._trim_preview_text(option, self.trigger_option_preview_length)}"
                 for idx, option in enumerate(trigger_options, start=1)
             )
-
             details = [f"default={default_flag}:{strength_text}/{clip_text}"]
             if alias_preview:
                 details.append(f"aliases={alias_preview}")
@@ -1167,59 +1554,49 @@ class ComfyUI:
             if entry.get("description"):
                 details.append(f"note={self._trim_preview_text(entry['description'], 60)}")
             lines.append(f"- {entry['display_name']} | " + " | ".join(details))
-
         manifest_path = context.get("manifest_path")
-        if manifest_path or context.get("scan_roots"):
-            lines.extend(
-                [
-                    "",
-                ]
-            )
         if context.get("scan_roots"):
+            lines.append("")
             lines.append("LoRA 扫描根目录：")
             for root in context.get("scan_roots", []):
                 lines.append(f"- {root}")
         if manifest_path:
-            lines.extend(
-                [
-                    f"工作流 sidecar 元数据文件：{manifest_path}",
-                    "如果某个 LoRA 有额外 aliases、trigger_words、prompt_hints、description，请按这些信息理解。",
-                ]
-            )
-
+            lines.extend([
+                "",
+                f"工作流 sidecar 元数据文件：{manifest_path}",
+                "如果某个 LoRA 有额外 aliases、trigger_words、prompt_hints、description，请按这些信息理解。",
+            ])
         return "\n".join(lines).strip()
 
     def resolve_lora_selections(self, selections, workflow_file: str = None) -> list:
         if not selections:
             return []
-
-        context = self.get_lora_runtime_context(workflow_file)
+        try:
+            context = self.get_lora_runtime_context(workflow_file)
+        except Exception as exc:
+            logger.warning(f"[ComfyUI] LoRA context failed: {exc}")
+            return []
         catalog = context.get("catalog", {})
-        if not context.get("supported") or not catalog:
+        if not context.get("supported"):
             return []
 
         lookup = self._build_lora_lookup(catalog)
-
         resolved = []
         seen = set()
         clear_defaults = False
         for idx, item in enumerate(selections):
             if not isinstance(item, dict):
                 continue
-
             raw_name = str(item.get("name", "")).strip()
-            if not raw_name:
-                continue
-
             normalized_name = self._normalize_lora_key(raw_name)
             if item.get("control") == "clear_defaults" or normalized_name == self._normalize_lora_key(LORA_CLEAR_DEFAULTS_TOKEN):
                 clear_defaults = True
                 continue
+            if not raw_name:
+                continue
 
             matched_key = lookup.get(normalized_name)
             if not matched_key:
-                # P2b 兜底：解析时把含冒号的名字按 rsplit(":", 2) 拆过，未命中时用原始
-                # token（raw_token）及其逐级去尾冒号变体再试，兼容 "character:v2" 这类名字。
                 raw_token = str(item.get("raw_token") or "").strip()
                 if raw_token:
                     for candidate in self._iter_lora_name_fallbacks(raw_token):
@@ -1240,9 +1617,7 @@ class ComfyUI:
                 "strength",
             )
             clip_strength = self._clamp_lora_strength(
-                self._coerce_lora_strength(
-                    item.get("clip_strength"), entry.get("default_clip_strength", strength)
-                ),
+                self._coerce_lora_strength(item.get("clip_strength"), entry.get("default_clip_strength", strength)),
                 raw_name,
                 "clip",
             )
@@ -1255,42 +1630,40 @@ class ComfyUI:
                     continue
                 if trigger_index < 1 or trigger_index > len(entry.get("trigger_options", [])):
                     continue
+                if trigger_index in valid_trigger_indexes:
+                    continue
                 valid_trigger_indexes.append(trigger_index)
                 selected_prompt_hints.append(entry["trigger_options"][trigger_index - 1])
-
             if not selected_prompt_hints:
                 if entry.get("prompt_hints"):
                     selected_prompt_hints = list(entry.get("prompt_hints", []))
                 elif len(entry.get("trigger_options", [])) == 1:
                     selected_prompt_hints = [entry["trigger_options"][0]]
-
-            resolved.append(
-                {
-                    "name": entry.get("workflow_name") or entry.get("loader_name") or entry.get("display_name"),
-                    "display_name": entry.get("display_name") or raw_name,
-                    "workflow_name": entry.get("workflow_name") or "",
-                    "loader_name": entry.get("loader_name") or "",
-                    "requested_name": raw_name,
-                    "strength": strength,
-                    "clip_strength": clip_strength,
-                    "aliases": entry.get("aliases", []),
-                    "trigger_words": entry.get("trigger_words", []),
-                    "prompt_hints": entry.get("prompt_hints", []),
-                    "trigger_options": entry.get("trigger_options", []),
-                    "trigger_indexes": valid_trigger_indexes,
-                    "selected_prompt_hints": selected_prompt_hints,
-                    "description": entry.get("description", ""),
-                }
-            )
+            resolved.append({
+                "name": entry.get("workflow_name") or entry.get("loader_name") or entry.get("display_name"),
+                "display_name": entry.get("display_name") or raw_name,
+                "workflow_name": entry.get("workflow_name") or "",
+                "loader_name": entry.get("loader_name") or "",
+                "requested_name": raw_name,
+                "strength": strength,
+                "clip_strength": clip_strength,
+                "aliases": entry.get("aliases", []),
+                "trigger_words": entry.get("trigger_words", []),
+                "prompt_hints": entry.get("prompt_hints", []),
+                "trigger_options": entry.get("trigger_options", []),
+                "trigger_indexes": valid_trigger_indexes,
+                "selected_prompt_hints": selected_prompt_hints,
+                "description": entry.get("description", ""),
+            })
             seen.add(matched_key)
-
             if len(resolved) >= self.max_lora_count:
                 remaining = [
                     str(sel.get("name") or "").strip()
-                    for sel in selections[idx + 1 :]
+                    for sel in selections[idx + 1:]
                     if isinstance(sel, dict)
                     and str(sel.get("name") or "").strip()
                     and sel.get("control") != "clear_defaults"
+                    and self._normalize_lora_key(str(sel.get("name") or "")) != self._normalize_lora_key(LORA_CLEAR_DEFAULTS_TOKEN)
                 ]
                 if remaining:
                     logger.warning(
@@ -1304,7 +1677,6 @@ class ComfyUI:
 
     @staticmethod
     def _iter_lora_name_fallbacks(raw_token: str):
-        """逐级去掉尾部冒号段："A:v2:0.8" -> A:v2:0.8, A:v2, A"""
         token = str(raw_token or "").strip()
         if not token:
             return
@@ -1316,7 +1688,6 @@ class ComfyUI:
             yield token
 
     async def warm_lora_context_async(self):
-        """在事件循环线程外预热 LoRA 上下文缓存，避免目录扫描阻塞主循环。"""
         if not self.lora_control_enabled:
             return
         try:
@@ -1327,16 +1698,14 @@ class ComfyUI:
     def _inject_selected_lora_prompt_hints(self, prompt: str, selections: list):
         if not (self.inject_selected_lora_hints and selections):
             return prompt, []
-
         existing_tokens = {
             self._normalize_prompt_token(token)
             for token in str(prompt or "").split(",")
             if str(token).strip()
         }
-
         injected = []
         for item in selections:
-            if item.get("control"):
+            if not isinstance(item, dict) or item.get("control"):
                 continue
             selected_tokens = self._expand_prompt_hint_tokens(
                 item.get("selected_prompt_hints", []) or item.get("prompt_hints", [])
@@ -1348,13 +1717,21 @@ class ComfyUI:
                     continue
                 injected.append(cleaned)
                 existing_tokens.add(normalized)
-
         if not injected:
             return prompt, []
-
         prefix = ", ".join(injected)
         final_prompt = f"{prefix}, {str(prompt or '').strip()}".strip(", ").strip()
         return final_prompt, injected
+
+    @staticmethod
+    def _format_lora_metadata(selections, applied):
+        out = []
+        if any(isinstance(s, dict) and s.get("control") == "clear_defaults" for s in (selections or [])):
+            out.append(LORA_CLEAR_DEFAULTS_TOKEN)
+        for name in applied or []:
+            if name and name not in out:
+                out.append(name)
+        return out
 
     def _rebuild_lora_text(self, items: list, active_only: bool = True) -> str:
         tokens = []
@@ -1366,7 +1743,6 @@ class ComfyUI:
             name = str(item.get("name", "")).strip()
             if not name:
                 continue
-
             strength = self._format_lora_strength(self._coerce_lora_strength(item.get("strength"), 1.0))
             clip_strength = self._format_lora_strength(
                 self._coerce_lora_strength(item.get("clipStrength"), item.get("strength") or 1.0)
@@ -1375,19 +1751,20 @@ class ComfyUI:
                 tokens.append(f"<lora:{name}:{strength}>")
             else:
                 tokens.append(f"<lora:{name}:{strength}:{clip_strength}>")
-
         return ", ".join(tokens)
 
     def _apply_lora_selections(self, workflow: dict, selections: list):
         if not selections:
             return []
-
         loader_nodes = self._find_lora_loader_nodes(workflow)
         if not loader_nodes:
             return []
-
-        clear_defaults = any(item.get("control") == "clear_defaults" for item in selections if isinstance(item, dict))
-        effective_selections = [item for item in selections if isinstance(item, dict) and not item.get("control")]
+        clear_defaults = any(
+            isinstance(item, dict) and item.get("control") == "clear_defaults" for item in selections
+        )
+        effective_selections = [
+            item for item in selections if isinstance(item, dict) and not item.get("control")
+        ]
         selected_lookup = {}
         for selection in effective_selections:
             for candidate in (
@@ -1400,16 +1777,17 @@ class ComfyUI:
                 normalized = self._normalize_lora_key(candidate)
                 if normalized:
                     selected_lookup.setdefault(normalized, selection)
-
         applied = []
-
         for _, node_data in loader_nodes:
             inputs = node_data.get("inputs", {})
+            if not isinstance(inputs, dict):
+                continue
             lora_container = inputs.get("loras", {})
+            if not isinstance(lora_container, dict):
+                continue
             items = lora_container.get("__value__", [])
             if not isinstance(items, list):
                 continue
-
             node_applied_keys = set()
             for item in items:
                 if not isinstance(item, dict):
@@ -1417,7 +1795,6 @@ class ComfyUI:
                 name = str(item.get("name", "")).strip()
                 if not name:
                     continue
-
                 selection = selected_lookup.get(self._normalize_lora_key(name))
                 if selection:
                     item["active"] = True
@@ -1429,7 +1806,6 @@ class ComfyUI:
                         applied.append(label)
                 elif clear_defaults or not self.keep_workflow_defaults_when_selected:
                     item["active"] = False
-
             for selection in effective_selections:
                 selection_key = self._normalize_lora_key(selection.get("name"))
                 if selection_key in node_applied_keys:
@@ -1441,40 +1817,93 @@ class ComfyUI:
                 )
                 if not runtime_name:
                     continue
-                items.append(
-                    {
-                        "name": runtime_name,
-                        "strength": self._format_lora_strength(selection["strength"]),
-                        "active": True,
-                        "expanded": False,
-                        "clipStrength": self._format_lora_strength(selection["clip_strength"]),
-                    }
-                )
+                items.append({
+                    "name": runtime_name,
+                    "strength": self._format_lora_strength(selection["strength"]),
+                    "active": True,
+                    "expanded": False,
+                    "clipStrength": self._format_lora_strength(selection["clip_strength"]),
+                })
                 node_applied_keys.add(selection_key)
                 label = selection.get("display_name") or runtime_name
                 if label not in applied:
                     applied.append(label)
-
             inputs["text"] = self._rebuild_lora_text(items, active_only=True)
-
         return applied
 
+    # ------------------------------------------------------------------
+    # workflow path safety / JSON loading
+    # ------------------------------------------------------------------
     def _resolve_workflow_path(self, workflow_file: str = None) -> Path:
-        """解析工作流路径；workflow_file 为空时用全局当前工作流。"""
+        """Resolve a workflow file name safely against workflow_dir.
+
+        Rejects path separators, drive prefixes, '..', non-basename and non-.json
+        names, and anything whose resolved parent is not workflow_dir.
+        """
         name = str(workflow_file or "").strip()
         if not name:
-            return self.workflow_path
-        if "/" in name or "\\" in name or ".." in name:
+            workflow_path = getattr(self, "workflow_path", None)
+            workflow_dir = getattr(self, "workflow_dir", None)
+            if workflow_path is None:
+                filename = getattr(self, "wf_filename", None) or ""
+                if not filename or workflow_dir is None:
+                    raise ValueError("未配置当前工作流文件")
+                workflow_path = Path(workflow_dir) / filename
+            path = Path(workflow_path)
+            try:
+                root = Path(workflow_dir).resolve() if workflow_dir is not None else path.resolve(strict=False).parent
+                if path.resolve(strict=False).parent != root:
+                    raise ValueError(f"工作流路径不在工作流目录内: {path.name}")
+            except ValueError:
+                raise
+            except Exception as exc:
+                raise ValueError(f"工作流路径无法解析: {exc}")
+            return path
+        if "/" in name or "\\" in name or ".." in name or ":" in name:
             raise ValueError(f"工作流文件名非法: {name}")
-        return self.workflow_dir / name
+        if Path(name).name != name:
+            raise ValueError(f"工作流文件名非法: {name}")
+        if not name.casefold().endswith(".json"):
+            raise ValueError(f"工作流文件名必须以 .json 结尾: {name}")
+        root = Path(self.workflow_dir).resolve()
+        candidate = Path(self.workflow_dir) / name
+        try:
+            resolved = candidate.resolve(strict=False)
+        except Exception as exc:
+            raise ValueError(f"工作流路径无法解析: {name}: {exc}")
+        if resolved.parent != root:
+            raise ValueError(f"工作流路径不在工作流目录内: {name}")
+        return candidate
 
     def _load_workflow(self, workflow_file: str = None):
         path = self._resolve_workflow_path(workflow_file)
         if not path.exists():
             raise FileNotFoundError(f"工作流文件不存在: {path}")
-        with open(path, "r", encoding="utf-8") as f:
-            return json.load(f)
+        data = self._read_json_file(path)
+        if not isinstance(data, dict) or not data:
+            raise ValueError(f"工作流内容为空或不是 API 格式 JSON: {path.name}")
+        return data
 
+    def _workflow_label(self, workflow_file: str = None) -> str:
+        name = str(workflow_file or "").strip()
+        if not name:
+            return getattr(self, "wf_filename", "") or "workflow"
+        try:
+            return self._resolve_workflow_path(name).name
+        except ValueError:
+            return name
+
+    def _analyze(self, workflow) -> dict:
+        return WorkflowGraphAnalyzer(
+            workflow,
+            input_id=getattr(self, "input_id", None),
+            neg_node_id=getattr(self, "neg_node_id", None),
+            output_id=getattr(self, "output_id", None),
+        ).analyze()
+
+    # ------------------------------------------------------------------
+    # node id helpers (legacy graph heuristics kept for compatibility)
+    # ------------------------------------------------------------------
     @staticmethod
     def _ref_node_id(value):
         if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
@@ -1483,7 +1912,6 @@ class ComfyUI:
 
     @staticmethod
     def _sampler_link_pairs(workflow):
-        """Collect (positive_id, negative_id) link pairs from every sampler-like node."""
         pairs = []
         for _, node in workflow.items():
             if not isinstance(node, dict):
@@ -1491,19 +1919,13 @@ class ComfyUI:
             if "KSampler" not in str(node.get("class_type", "")):
                 continue
             inputs = node.get("inputs", {}) if isinstance(node.get("inputs"), dict) else {}
-            pairs.append(
-                (
-                    ComfyUI._ref_node_id(inputs.get("positive")),
-                    ComfyUI._ref_node_id(inputs.get("negative")),
-                )
-            )
+            pairs.append((
+                ComfyUI._ref_node_id(inputs.get("positive")),
+                ComfyUI._ref_node_id(inputs.get("negative")),
+            ))
         return pairs
 
-    # --- editor-style workflow support ---
-    _TEXT_INPUT_KEYS = ("text", "opt_text", "string", "text_positive", "positive", "prompt", "wildcard_text")
-
     def _has_writable_text(self, workflow, node_id):
-        """放宽版文本输入判断：编辑节点（如 Easy_QwenEdit2509）的 prompt 输入也算。"""
         node = workflow.get(str(node_id)) if node_id else None
         if not isinstance(node, dict):
             return False
@@ -1516,66 +1938,11 @@ class ComfyUI:
         return any(key in inputs for key in self._TEXT_INPUT_KEYS)
 
     def _is_safe_prompt_node(self, workflow, node_id):
-        """放宽版正向候选校验：可写文本且未被任何采样器当作 negative 使用。"""
         if not self._has_writable_text(workflow, node_id):
             return False
         pairs = self._sampler_link_pairs(workflow)
         negative_ids = {neg for _, neg in pairs if neg}
         return str(node_id) not in negative_ids
-
-    def _detect_node_ids(self, workflow):
-        """Pick prompt/negative/output nodes from the graph when configured ids are stale.
-
-        Positive 只认采样器 positive 连线指向的文本节点，且绝不采用任何采样器的
-        negative 目标，避免把用户提示词写进负面提示词节点；negative 仅作为参考值
-        返回，是否采用由调用方决定。
-        """
-        found = {}
-        pairs = self._sampler_link_pairs(workflow)
-        negative_ids = {neg for _, neg in pairs if neg}
-        positive_ids = [pos for pos, _ in pairs if pos]
-
-        for pos in positive_ids:
-            if pos not in negative_ids and self._has_text_input(workflow, pos) and "input" not in found:
-                found["input"] = pos
-        if "input" not in found:
-            for nid, node in workflow.items():
-                if (
-                    isinstance(node, dict)
-                    and str(nid) not in negative_ids
-                    and self._has_text_input(workflow, nid)
-                ):
-                    found["input"] = str(nid)
-                    break
-        if "input" not in found:
-            # 编辑类工作流：正向文本可能来自 Easy_QwenEdit / Kontext 等带 prompt 输入的
-            # 编辑节点，采样器 positive 连线中间隔着 conditioning 包装节点，strict 识别
-            # 找不到时放宽为“有可写文本输入且未被当 negative 使用”的节点。
-            for nid, node in workflow.items():
-                if (
-                    isinstance(node, dict)
-                    and str(nid) not in negative_ids
-                    and self._has_writable_text(workflow, nid)
-                ):
-                    found["input"] = str(nid)
-                    found["input_mode"] = "editor"
-                    break
-
-        for _, neg in pairs:
-            if neg and self._has_text_input(workflow, neg):
-                found["neg"] = neg
-                break
-        if "neg" not in found:
-            for nid, node in workflow.items():
-                if str(nid) != found.get("input") and self._has_text_input(workflow, nid):
-                    found["neg"] = str(nid)
-                    break
-
-        for nid, node in workflow.items():
-            if isinstance(node, dict) and node.get("class_type") in ("SaveImage", "PreviewImage"):
-                found["output"] = str(nid)
-                break
-        return found
 
     @staticmethod
     def _has_text_input(workflow, node_id):
@@ -1588,11 +1955,6 @@ class ComfyUI:
         return "TextEncode" in str(node.get("class_type", "")) and "clip" in inputs
 
     def _is_positive_text_node(self, workflow, node_id):
-        """True 仅当该节点是文本节点且没有被任何采样器当作 negative 使用。
-
-        采样器存在 positive 连线时，还要求节点确实出现在 positive 目标里，
-        这样即便配置误填成负面提示词节点也不会被当成正向节点写入。
-        """
         if not self._has_text_input(workflow, node_id):
             return False
         pairs = self._sampler_link_pairs(workflow)
@@ -1609,49 +1971,90 @@ class ComfyUI:
         node = workflow.get(str(node_id)) if node_id else None
         return isinstance(node, dict) and node.get("class_type") in ("SaveImage", "PreviewImage")
 
-    def _ensure_node_ids(self, workflow, workflow_file: str = None):
-        """Fix a stale or wrong-kind positive/output id.
+    def _detect_node_ids(self, workflow):
+        """Legacy heuristic detector (kept for compatibility; new code uses the graph)."""
+        found = {}
+        pairs = self._sampler_link_pairs(workflow)
+        negative_ids = {neg for _, neg in pairs if neg}
+        positive_ids = [pos for pos, _ in pairs if pos]
+        for pos in positive_ids:
+            if pos not in negative_ids and self._has_text_input(workflow, pos) and "input" not in found:
+                found["input"] = pos
+        if "input" not in found:
+            for nid, node in workflow.items():
+                if (
+                    isinstance(node, dict)
+                    and str(nid) not in negative_ids
+                    and self._has_text_input(workflow, nid)
+                ):
+                    found["input"] = str(nid)
+                    break
+        if "input" not in found:
+            for nid, node in workflow.items():
+                if (
+                    isinstance(node, dict)
+                    and str(nid) not in negative_ids
+                    and self._has_writable_text(workflow, nid)
+                ):
+                    found["input"] = str(nid)
+                    found["input_mode"] = "editor"
+                    break
+        for _, neg in pairs:
+            if neg and self._has_text_input(workflow, neg):
+                found["neg"] = neg
+                break
+        if "neg" not in found:
+            for nid, node in workflow.items():
+                if str(nid) != found.get("input") and self._has_text_input(workflow, nid):
+                    found["neg"] = str(nid)
+                    break
+        for nid, node in workflow.items():
+            if isinstance(node, dict) and node.get("class_type") in ("SaveImage", "PreviewImage"):
+                found["output"] = str(nid)
+                break
+        return found
 
-        负面节点 ID 尊重用户配置：非空时永不自动改写，只有配置为空时才补一个参考值。
-        """
-        detected = self._detect_node_ids(workflow)
+    def _ensure_node_ids(self, workflow, workflow_file: str = None):
+        """Use the graph analysis to fix stale/wrong configured node ids in place."""
+        # 兼容 __new__/部分初始化实例：保证三个节点 ID 属性存在
+        if not hasattr(self, "input_id"):
+            self.input_id = ""
+        if not hasattr(self, "neg_node_id"):
+            self.neg_node_id = ""
+        if not hasattr(self, "output_id"):
+            self.output_id = ""
+        graph = self._analyze(workflow)
         label = self._workflow_label(workflow_file)
         changes = []
-
-        if not self._is_positive_text_node(workflow, self.input_id):
-            candidate = detected.get("input")
-            if candidate and (
-                self._is_positive_text_node(workflow, candidate)
-                or (detected.get("input_mode") == "editor" and self._is_safe_prompt_node(workflow, candidate))
-            ):
-                if self.input_id and self._has_text_input(workflow, self.input_id):
-                    logger.warning(
-                        f"[ComfyUI] 配置的正向节点 {self.input_id} 实际是负面提示词节点，"
-                        f"已改用 {candidate}，避免提示词写进负面条件"
-                    )
-                self.input_id = candidate
-                changes.append(f"input={self.input_id}")
-
-        if not self.neg_node_id and self._has_text_input(workflow, detected.get("neg")):
-            self.neg_node_id = detected["neg"]
-            logger.info(
-                f"[ComfyUI] 未配置负面节点，工作流 {label} 自动识别为 {self.neg_node_id}"
-            )
-
-        if not self._is_output_node(workflow, self.output_id) and self._is_output_node(workflow, detected.get("output")):
-            self.output_id = detected["output"]
-            changes.append(f"output={self.output_id}")
-
+        old_input = getattr(self, "input_id", None)
+        candidate = graph.get("positive_node_id")
+        if candidate and str(candidate) != str(old_input):
+            if old_input and self._has_text_input(workflow, old_input) and not self._is_safe_prompt_node(workflow, old_input):
+                logger.warning(
+                    f"[ComfyUI] 配置的正向节点 {old_input} 实际是负面提示词节点，"
+                    f"已改用 {candidate}，避免提示词写进负面条件"
+                )
+            self.input_id = str(candidate)
+            changes.append(f"input={self.input_id}")
+        current_neg = getattr(self, "neg_node_id", None)
+        if not current_neg and graph.get("negative_node_id"):
+            self.neg_node_id = str(graph["negative_node_id"])
+            logger.info(f"[ComfyUI] 未配置负面节点，工作流 {label} 自动识别为 {self.neg_node_id}")
+            changes.append(f"neg={self.neg_node_id}")
+        current_output = getattr(self, "output_id", None)
+        if not self._is_output_node(workflow, current_output):
+            outputs = graph.get("output_ids") or []
+            if outputs and str(outputs[0]) != str(current_output):
+                self.output_id = str(outputs[0])
+                changes.append(f"output={self.output_id}")
         if changes:
             logger.warning(
-                f"[ComfyUI] 配置的节点 ID 不适用于工作流 {label}，已自动识别: "
-                + ", ".join(changes)
+                f"[ComfyUI] 节点 ID 已按图关系校准（工作流 {label}）: " + ", ".join(changes)
             )
         return bool(changes)
 
     @staticmethod
     def _normalize_tag_text(tag):
-        """把 tag 归一化到可比较的形式：去括号/权重、下划线转空格、小写、压缩空白。"""
         if not isinstance(tag, str):
             return ""
         text = tag.strip().strip("()[]{} ").strip()
@@ -1661,17 +2064,11 @@ class ComfyUI:
 
     @classmethod
     def _split_tag_text(cls, text):
-        """按未被括号包裹的逗号切分 tag 列表（保留 (tag:1.2) 这类权重语法）。"""
         if not isinstance(text, str) or not text.strip():
             return []
         return [part.strip() for part in re.split(r",(?![^()]*\))", text) if part.strip()]
 
     def _negative_tag_set(self, workflow):
-        """工作流负面节点与配置 negative_prompt 里出现的 tag 集合。
-
-        配置里的 neg_node_id 可能指向一个已不存在于当前工作流的节点（换工作流后很常见），
-        这种情况下按采样器的 negative 连线回退取值，避免负面词过滤失效。
-        """
         tags = set()
         candidate_ids = []
         if self.neg_node_id:
@@ -1679,7 +2076,6 @@ class ComfyUI:
         detected_neg = self._detect_node_ids(workflow).get("neg")
         if detected_neg and str(detected_neg) not in candidate_ids:
             candidate_ids.append(str(detected_neg))
-
         for node_id in candidate_ids:
             if not node_id or str(node_id) == str(self.input_id):
                 continue
@@ -1687,23 +2083,18 @@ class ComfyUI:
             if not isinstance(node, dict):
                 continue
             inputs = node.get("inputs") or {}
+            if not isinstance(inputs, dict):
+                continue
             for key in ("text", "string", "negative", "text_negative", "prompt"):
                 value = inputs.get(key)
                 if isinstance(value, str) and value.strip():
-                    tags.update(
-                        self._normalize_tag_text(item)
-                        for item in self._split_tag_text(value)
-                    )
+                    tags.update(self._normalize_tag_text(item) for item in self._split_tag_text(value))
                     break
-        tags.update(
-            self._normalize_tag_text(item)
-            for item in self._split_tag_text(self.neg_prompt or "")
-        )
+        tags.update(self._normalize_tag_text(item) for item in self._split_tag_text(getattr(self, "neg_prompt", "") or ""))
         tags.discard("")
         return tags
 
     def _strip_negative_tags(self, workflow, prompt):
-        """把误写进正向提示词的负面 tag 去掉，保证负面词只出现在负面节点里。"""
         if not isinstance(prompt, str) or not prompt.strip():
             return prompt, []
         negatives = self._negative_tag_set(workflow)
@@ -1720,113 +2111,182 @@ class ComfyUI:
             return prompt, []
         return ", ".join(kept), removed
 
-    def _workflow_label(self, workflow_file: str = None) -> str:
-        """日志用的工作流名：显式指定时取该文件名，否则取全局当前工作流。"""
-        name = str(workflow_file or "").strip()
-        if not name:
-            return self.wf_filename
+    # ------------------------------------------------------------------
+    # graph-driven sampler defaults / parameter injection
+    # ------------------------------------------------------------------
+    def _sampler_view(self, workflow, node_id):
+        node = workflow.get(str(node_id)) if isinstance(workflow, dict) else None
+        if not isinstance(node, dict):
+            return None
+        ins = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+
+        def _lit(key):
+            value = ins.get(key)
+            return None if is_link(value) else value
+
+        seed = _lit("seed")
+        if seed is None:
+            seed = _lit("noise_seed")
+        if seed is None:
+            src = _link_src(ins.get("noise"))
+            rn = workflow.get(src) if src else None
+            if isinstance(rn, dict) and str(rn.get("class_type") or "") == "RandomNoise":
+                rins = rn.get("inputs") if isinstance(rn.get("inputs"), dict) else {}
+                ns = rins.get("noise_seed")
+                if not is_link(ns):
+                    seed = ns
+        steps = _lit("steps")
+        cfg = _lit("cfg")
+        sn = _lit("sampler_name")
+        sch = _lit("scheduler")
         try:
-            return self._resolve_workflow_path(name).name
-        except ValueError:
-            return name
-
-    def _inject_params(
-        self,
-        workflow,
-        prompt,
-        lora_selections=None,
-        write_prompt=True,
-        apply_lora_selections=False,
-        workflow_file: str = None,
-    ):
-        """注入提示词/步数/种子，并返回本次实际使用的 (input, neg, output) 节点 ID。
-
-        显式传入 ``workflow_file`` 时，自动识别出的节点 ID 只在本调用内生效，
-        调用结束后恢复实例原值 —— 这样页面级图生图换用别的工作流不会污染
-        文生图正在使用的节点配置。
-        """
-        isolated = bool(str(workflow_file or "").strip())
-        saved = (self.input_id, self.neg_node_id, self.output_id)
+            steps_val = int(steps) if _is_number(steps) else None
+        except (TypeError, ValueError):
+            steps_val = None
         try:
-            self._inject_params_impl(
-                workflow,
-                prompt,
-                lora_selections,
-                write_prompt,
-                apply_lora_selections,
-                workflow_file,
-            )
-            return (self.input_id, self.neg_node_id, self.output_id)
-        finally:
-            if isolated:
-                self.input_id, self.neg_node_id, self.output_id = saved
+            cfg_val = float(cfg) if _is_number(cfg) else None
+        except (TypeError, ValueError):
+            cfg_val = None
+        try:
+            seed_val = int(seed) if _is_number(seed) else None
+        except (TypeError, ValueError):
+            seed_val = None
+        return {
+            "node_id": str(node_id),
+            "class_type": str(node.get("class_type") or ""),
+            "seed": seed_val,
+            "steps": steps_val,
+            "cfg": cfg_val,
+            "sampler_name": sn if isinstance(sn, str) else None,
+            "scheduler": sch if isinstance(sch, str) else None,
+            "_inputs": ins,
+        }
 
-    def _inject_params_impl(
-        self,
-        workflow,
-        prompt,
-        lora_selections=None,
-        write_prompt=True,
-        apply_lora_selections=False,
-        workflow_file: str = None,
-    ):
-        """Inject prompt, optional LoRA selections, steps overrides, and seeds into workflow."""
+    def _sampler_views(self, workflow, graph=None):
+        if graph is None:
+            graph = self._analyze(workflow)
+        base_set = set(graph.get("base_sampler_ids") or [])
+        views = []
+        for sid in list(graph.get("base_sampler_ids") or []) + list(graph.get("secondary_sampler_ids") or []):
+            view = self._sampler_view(workflow, sid)
+            if view is None:
+                continue
+            view["stage"] = "base" if sid in base_set else "secondary"
+            views.append(view)
+        return views
+
+    @staticmethod
+    def _public_sampler_view(view):
+        return {k: v for k, v in view.items() if not str(k).startswith("_") and k != "stage" or k == "stage"}
+
+    def _sampler_defaults(self, workflow, graph=None, views=None):
+        if graph is None:
+            graph = self._analyze(workflow)
+        if views is None:
+            views = self._sampler_views(workflow, graph)
+        base_views = [v for v in views if v.get("stage") == "base"]
+        params = {"seed": None, "steps": None, "cfg": None, "sampler_name": None, "scheduler": None}
+        controls = {"seed": False, "steps": False, "cfg": False, "sampler_name": False, "scheduler": False}
+        for view in base_views:
+            ins = view.get("_inputs") or {}
+            for key in ("steps", "cfg", "sampler_name", "scheduler"):
+                if key in ins and not is_link(ins[key]):
+                    controls[key] = True
+            if ("seed" in ins and not is_link(ins["seed"])) or ("noise_seed" in ins and not is_link(ins["noise_seed"])):
+                controls["seed"] = True
+        if base_views:
+            first = base_views[0]
+            for key in params:
+                params[key] = first.get(key)
+        for node in (workflow or {}).values():
+            if not isinstance(node, dict) or str(node.get("class_type") or "") != "RandomNoise":
+                continue
+            ins = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+            if "noise_seed" in ins and not is_link(ins["noise_seed"]):
+                controls["seed"] = True
+                if params["seed"] is None and _is_number(ins.get("noise_seed")):
+                    params["seed"] = int(ins["noise_seed"])
+        return params, controls
+
+    def _base_size(self, workflow, graph=None):
+        if graph is None:
+            graph = self._analyze(workflow)
+        for nid in graph.get("base_latent_ids") or []:
+            node = (workflow or {}).get(nid)
+            if not isinstance(node, dict):
+                continue
+            ins = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
+            w, h = ins.get("width"), ins.get("height")
+            if _is_number(w) and _is_number(h):
+                return {"width": int(w), "height": int(h)}
+        return {"width": None, "height": None}
+
+    def _inject_params_ex(self, workflow, prompt, lora_selections=None, write_prompt=True,
+                          apply_lora_selections=False, workflow_file=None, generation_params=None):
+        """Inject prompt/LoRA/steps-override/seeds/params and return
+        (input_id, neg_id, output_id, info, applied_loras)."""
+        params = normalize_generation_params(generation_params)
         if not write_prompt:
-            # 原生图生图工作流：只刷新种子与步数覆盖，绝不改写工作流自带的提示词。
             prompt = None
-            lora_selections = None
         self._ensure_node_ids(workflow, workflow_file)
-        prompt, removed_negative = self._strip_negative_tags(workflow, prompt)
-        if removed_negative:
-            logger.info(
-                f"[ComfyUI] 已从正向提示词移除 {len(removed_negative)} 个与负面提示词重复的 tag: "
-                + ", ".join(removed_negative)
-            )
+        graph = self._analyze(workflow)
+
         if prompt is not None:
+            prompt, removed_negative = self._strip_negative_tags(workflow, prompt)
+            if removed_negative:
+                logger.info(
+                    f"[ComfyUI] 已从正向提示词移除 {len(removed_negative)} 个与负面提示词重复的 tag: "
+                    + ", ".join(removed_negative)
+                )
             node = workflow.get(self.input_id)
-            if not node:
+            if not isinstance(node, dict):
                 message = (
                     f"工作流 {self._workflow_label(workflow_file)} 中没有输入节点 {self.input_id}；"
                     "请检查插件配置里的 input_node_id（正向提示词节点），或把工作流改成 API 格式"
                 )
                 logger.error(f"critical: {message}")
                 raise ValueError(message)
-
-            inputs = node.get("inputs", {})
-            target_keys = [
-                "text",
-                "opt_text",
-                "string",
-                "text_positive",
-                "positive",
-                "prompt",
-                "wildcard_text",
-            ]
-            for key in target_keys:
-                if key in inputs:
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                raise ValueError(
+                    f"工作流 {self._workflow_label(workflow_file)} 的输入节点 {self.input_id} 结构异常（inputs 不是对象）"
+                )
+            wrote = False
+            for key in self._TEXT_INPUT_KEYS:
+                if key in inputs and not is_link(inputs[key]):
                     inputs[key] = prompt
+                    wrote = True
                     break
-
-        if prompt is not None and self.neg_node_id and self.neg_prompt:
-            neg_node = workflow.get(self.neg_node_id)
-            if neg_node:
-                n_inputs = neg_node.get("inputs", {})
-                n_keys = ["text", "string", "negative", "text_negative", "prompt"]
-                for n_key in n_keys:
-                    if n_key in n_inputs:
-                        existing_neg = str(n_inputs.get(n_key, "")).strip()
-                        config_neg = self.neg_prompt.strip()
-
-                        if existing_neg and config_neg:
-                            n_inputs[n_key] = f"{existing_neg}, {config_neg}"
-                        elif config_neg:
-                            n_inputs[n_key] = config_neg
+            if not wrote:
+                for key in self._TEXT_INPUT_KEYS:
+                    if key in inputs:
+                        inputs[key] = prompt
+                        wrote = True
                         break
+            if not wrote:
+                raise ValueError(
+                    f"工作流 {self._workflow_label(workflow_file)} 的输入节点 {self.input_id} 没有可写入的文本输入"
+                )
+            if self.neg_node_id and self.neg_prompt and str(self.neg_node_id) != str(self.input_id):
+                neg_node = workflow.get(self.neg_node_id)
+                if isinstance(neg_node, dict):
+                    n_inputs = neg_node.get("inputs")
+                    if isinstance(n_inputs, dict):
+                        for n_key in ("text", "string", "negative", "text_negative", "prompt"):
+                            if n_key in n_inputs:
+                                existing_neg = str(n_inputs.get(n_key, "")).strip()
+                                config_neg = str(self.neg_prompt).strip()
+                                if existing_neg and config_neg:
+                                    n_inputs[n_key] = f"{existing_neg}, {config_neg}"
+                                elif config_neg:
+                                    n_inputs[n_key] = config_neg
+                                break
 
-        if (self.lora_control_enabled or apply_lora_selections) and lora_selections:
-            applied = self._apply_lora_selections(workflow, lora_selections)
-            if applied:
-                logger.info(f"[ComfyUI] applied LoRA selections: {', '.join(applied)}")
+        applied_loras = []
+        if lora_selections and (self.lora_control_enabled or apply_lora_selections):
+            applied_loras = self._apply_lora_selections(workflow, lora_selections)
+            if applied_loras:
+                logger.info(f"[ComfyUI] applied LoRA selections: {', '.join(applied_loras)}")
             else:
                 logger.info("[ComfyUI] LoRA selections detected, but no compatible LoRA stack node was found")
 
@@ -1839,110 +2299,154 @@ class ComfyUI:
             else:
                 logger.info("[ComfyUI] steps override configured but no matching reference was found")
 
-        base_seed = random.randint(1, 999999999999999)
-        ks_count = 0
+        base_ids = graph.get("base_sampler_ids") or []
+        base_inputs = []
+        for sid in base_ids:
+            node = workflow.get(sid)
+            if isinstance(node, dict) and isinstance(node.get("inputs"), dict):
+                base_inputs.append((sid, node["inputs"]))
+
+        random_base = random.randint(1, 999999999999999)
+        fixed_seed = params.get("seed")
+        base_seed = fixed_seed if fixed_seed is not None else random_base
         offset = 0
+        params_written = {}
+        inherited = {}
 
-        for _, node_data in workflow.items():
-            if not isinstance(node_data, dict):
-                continue
-            n_inputs = node_data.get("inputs", {})
-            if not isinstance(n_inputs, dict):
-                continue
-
-            changed = False
-
-            if "seed" in n_inputs:
-                n_inputs["seed"] = base_seed + offset
+        if params:
+            if not base_ids:
+                raise ValueError("工作流不含可覆写的采样器参数: " + ", ".join(params.keys()))
+            unsupported = []
+            for key in ("steps", "cfg", "sampler_name", "scheduler"):
+                if key in params:
+                    if not any(key in ins and not is_link(ins[key]) for _, ins in base_inputs):
+                        unsupported.append(key)
+            if "seed" in params:
+                seed_ok = any(
+                    ("seed" in ins and not is_link(ins["seed"])) or
+                    ("noise_seed" in ins and not is_link(ins["noise_seed"]))
+                    for _, ins in base_inputs
+                )
+                if not seed_ok:
+                    seed_ok = any(
+                        isinstance(nd, dict) and str(nd.get("class_type") or "") == "RandomNoise"
+                        and isinstance(nd.get("inputs"), dict)
+                        and "noise_seed" in nd["inputs"] and not is_link(nd["inputs"]["noise_seed"])
+                        for nd in workflow.values()
+                    )
+                if not seed_ok:
+                    unsupported.append("seed")
+            if unsupported:
+                raise ValueError("工作流不含可覆写的采样器参数: " + ", ".join(unsupported))
+            for key in ("steps", "cfg", "sampler_name", "scheduler"):
+                if key not in params:
+                    continue
+                for _, ins in base_inputs:
+                    if key in ins and not is_link(ins[key]):
+                        ins[key] = params[key]
+                params_written[key] = params[key]
+            targets = []
+            for _, ins in base_inputs:
+                if "seed" in ins and not is_link(ins["seed"]):
+                    targets.append((ins, "seed"))
+                if "noise_seed" in ins and not is_link(ins["noise_seed"]):
+                    targets.append((ins, "noise_seed"))
+            for nd in workflow.values():
+                if isinstance(nd, dict) and str(nd.get("class_type") or "") == "RandomNoise":
+                    ins = nd.get("inputs")
+                    if isinstance(ins, dict) and "noise_seed" in ins and not is_link(ins["noise_seed"]):
+                        targets.append((ins, "noise_seed"))
+            for ins, key in targets:
+                ins[key] = base_seed + offset
                 offset += 1
-                changed = True
+            if targets:
+                params_written["seed"] = base_seed
+        else:
+            for _, nd in workflow.items():
+                if not isinstance(nd, dict):
+                    continue
+                ins = nd.get("inputs")
+                if not isinstance(ins, dict):
+                    continue
+                if "seed" in ins and not is_link(ins["seed"]):
+                    ins["seed"] = base_seed + offset
+                    offset += 1
+                if "noise_seed" in ins and not is_link(ins["noise_seed"]):
+                    ins["noise_seed"] = base_seed + offset
+                    offset += 1
+            if offset:
+                params_written["seed"] = base_seed
 
-            if "noise_seed" in n_inputs:
-                n_inputs["noise_seed"] = base_seed + offset
-                offset += 1
-                changed = True
+        logger.info(f"[ComfyUI] base seed: {base_seed}, updated {offset} seed/noise_seed inputs")
+        default_view = self._sampler_view(workflow, base_ids[0]) if base_ids else None
+        for key in ("seed", "steps", "cfg", "sampler_name", "scheduler"):
+            if key in params_written:
+                continue
+            value = default_view.get(key) if default_view else None
+            if value is not None:
+                inherited[key] = value
+        info = {"params": params_written, "inherited": inherited}
+        return (self.input_id, self.neg_node_id, self.output_id, info, applied_loras)
 
-            if changed:
-                ks_count += 1
-
-        logger.info(
-            f"[ComfyUI] base seed: {base_seed}, updated {ks_count} seed/noise_seed inputs"
+    def _inject_params(self, workflow, prompt, lora_selections=None, write_prompt=True,
+                       apply_lora_selections=False, workflow_file=None):
+        """Legacy 3-tuple wrapper around _inject_params_ex."""
+        input_id, neg_id, output_id, _info, _loras = self._inject_params_ex(
+            workflow, prompt, lora_selections, write_prompt, apply_lora_selections,
+            workflow_file=workflow_file,
         )
+        return input_id, neg_id, output_id
 
     def _load_steps_override(self, workflow_file: str = None) -> dict:
-        """Load steps override sidecar for the current workflow."""
         try:
             path = self._resolve_workflow_path(workflow_file)
-            stem = path.stem
-            sidecar = path.parent / f"{stem}.steps.json"
-
+            sidecar = path.parent / f"{path.stem}.steps.json"
             if not sidecar.exists():
                 return {}
-
-            with open(sidecar, "r", encoding="utf-8") as f:
-                data = json.load(f)
-
+            data = self._read_json_file(sidecar)
             if not isinstance(data, dict):
                 return {}
-
             result = {}
             for key, value in data.items():
                 if isinstance(value, dict) and "steps" in value:
                     steps = value.get("steps")
-                    if isinstance(steps, (int, float)) and steps > 0:
+                    if _is_number(steps) and steps > 0:
                         result[str(key)] = int(steps)
-                elif isinstance(value, (int, float)) and value > 0:
+                elif _is_number(value) and value > 0:
                     result[str(key)] = int(value)
-
             return result
-
         except Exception as e:
             logger.warning(f"[ComfyUI] failed to read steps override file: {e}")
             return {}
 
     def _apply_steps_override(self, workflow: dict, overrides: dict):
-        """
-        Override steps by node id.
-
-        Only targets steps/steps_total fields that reference the requested ParameterBreak nodes.
-        """
         if not overrides:
             return 0
-
         pb_nodes = {}
         for nid, node_data in workflow.items():
             if isinstance(node_data, dict) and node_data.get("class_type") == "ParameterBreak":
                 pb_nodes[str(nid)] = node_data
-
         if not pb_nodes:
             logger.debug("[ComfyUI] no ParameterBreak nodes detected")
             return 0
-
         valid_overrides = {}
         for pb_id, steps in overrides.items():
             if pb_id in pb_nodes:
                 valid_overrides[pb_id] = steps
             else:
                 logger.warning(f"[ComfyUI] override target node {pb_id} not found in current workflow")
-
         if not valid_overrides:
             return 0
-
         override_count = 0
-        steps_keys = ("steps", "steps_total")
-
         for nid, node_data in workflow.items():
             if not isinstance(node_data, dict):
                 continue
-
             n_inputs = node_data.get("inputs", {})
             if not isinstance(n_inputs, dict):
                 continue
-
-            for key in steps_keys:
+            for key in ("steps", "steps_total"):
                 if key not in n_inputs:
                     continue
-
                 value = n_inputs[key]
                 if isinstance(value, list) and len(value) == 2:
                     ref_node_id = str(value[0])
@@ -1951,77 +2455,175 @@ class ComfyUI:
                         n_inputs[key] = new_steps
                         override_count += 1
                         logger.debug(f"[ComfyUI] node {nid}.{key}: [{ref_node_id}] -> {new_steps}")
-
         return override_count
 
+    # ------------------------------------------------------------------
+    # dimension / parameter helpers (instance level)
+    # ------------------------------------------------------------------
+    @staticmethod
+    def normalize_generation_params(params):
+        """Validate generation params (seed/steps/cfg/sampler_name/scheduler)."""
+        return normalize_generation_params(params)
+
+    def validate_dimensions(self, width, height, workflow=None, *, multiple=None):
+        """Validate dimensions with this instance's limits and a workflow's latent multiple."""
+        step = None
+        wf = None
+        if multiple is not None:
+            try:
+                m = int(multiple)
+                if m >= 1:
+                    step = m
+            except (TypeError, ValueError):
+                step = None
+        if isinstance(workflow, dict):
+            wf = workflow
+        elif isinstance(workflow, str) and workflow.strip():
+            try:
+                wf = self._load_workflow(workflow)
+            except Exception:
+                wf = None
+        if step is None and wf is not None:
+            graph = self._analyze(wf)
+            for nid in graph.get("base_latent_ids") or []:
+                node = wf.get(nid)
+                ins = node.get("inputs") if isinstance(node, dict) and isinstance(node.get("inputs"), dict) else {}
+                m = ins.get("multiple")
+                if _is_number(m) and int(m) >= 2:
+                    step = int(m)
+                    break
+        if step is None:
+            step = DEFAULT_MULTIPLE
+        return validate_dimensions(
+            width, height, multiple=step,
+            max_side=getattr(self, "max_side", DEFAULT_MAX_SIDE),
+            max_pixels=getattr(self, "max_pixels", DEFAULT_MAX_PIXELS),
+        )
+
+    def _fit_to_limits(self, width, height):
+        """Scale an image-derived size down into this instance's budget (8-aligned)."""
+        try:
+            w, h = int(width), int(height)
+        except (TypeError, ValueError):
+            raise ValueError("图片尺寸无效")
+        if w <= 0 or h <= 0:
+            raise ValueError("图片尺寸无效")
+        max_side = int(getattr(self, "max_side", DEFAULT_MAX_SIDE))
+        max_pixels = int(getattr(self, "max_pixels", DEFAULT_MAX_PIXELS))
+        scale = 1.0
+        if max(w, h) > max_side:
+            scale = min(scale, max_side / float(max(w, h)))
+        if w * h * scale * scale > max_pixels:
+            scale = min(scale, math.sqrt(max_pixels / float(w * h)))
+        nw = max(DEFAULT_MIN_SIDE, int(w * scale) // 8 * 8)
+        nh = max(DEFAULT_MIN_SIDE, int(h * scale) // 8 * 8)
+        nw = min(nw, max_side)
+        nh = min(nh, max_side)
+        if nw % 8:
+            nw = max(DEFAULT_MIN_SIDE, (nw // 8) * 8)
+        if nh % 8:
+            nh = max(DEFAULT_MIN_SIDE, (nh // 8) * 8)
+        return validate_dimensions(nw, nh, multiple=8, max_side=max_side, max_pixels=max_pixels)
+
+    @staticmethod
+    def _image_dimensions(path):
+        try:
+            from PIL import Image as PILImage
+            with PILImage.open(path) as im:
+                w, h = im.size
+            return int(w), int(h)
+        except Exception:
+            return (None, None)
+
+    _ASPECT_RATIO_LABELS = (
+        (1, 1, "1:1 (Square)"),
+        (2, 3, "2:3 (Portrait Photo)"),
+        (3, 2, "3:2 (Photo)"),
+        (3, 4, "3:4 (Portrait Standard)"),
+        (4, 3, "4:3 (Standard)"),
+        (9, 16, "9:16 (Portrait Widescreen)"),
+        (16, 9, "16:9 (Widescreen)"),
+        (21, 9, "21:9 (Ultrawide)"),
+    )
+
+    @classmethod
+    def _exact_aspect_ratio(cls, width: int, height: int) -> str:
+        if height:
+            for a, b, label in cls._ASPECT_RATIO_LABELS:
+                if width * b == height * a:
+                    return label
+        return "自定义"
+
+    # ------------------------------------------------------------------
+    # img2img / latent helpers (graph based)
+    # ------------------------------------------------------------------
     def _img2img_target_pixels(self, workflow):
-        """图生图目标像素量：优先取 Latent/Params 类节点的 width/height 字面量。"""
-        preferred = None
-        fallback = None
-        for node in workflow.values():
+        graph = self._analyze(workflow)
+        best = None
+        for nid in graph.get("base_latent_ids") or []:
+            node = workflow.get(nid)
             if not isinstance(node, dict):
                 continue
-            ins = node.get("inputs", {})
-            if not isinstance(ins, dict):
-                continue
+            ins = node.get("inputs") if isinstance(node.get("inputs"), dict) else {}
             w, h = ins.get("width"), ins.get("height")
-            if not (isinstance(w, int) and isinstance(h, int) and 0 < w <= 8192 and 0 < h <= 8192):
-                continue
-            name = str(node.get("class_type", "")).lower()
-            px = w * h
-            if "latent" in name or "params" in name:
-                if preferred is None or px > preferred:
-                    preferred = px
-            elif fallback is None or px > fallback:
-                fallback = px
-        return preferred or fallback
+            if _is_number(w) and _is_number(h) and 0 < w <= 8192 and 0 < h <= 8192:
+                px = int(w) * int(h)
+                if best is None or px > best:
+                    best = px
+        return best
 
-    def _prepare_img2img_input(self, image_path, workflow):
-        """QQ 压缩图常低于工作流目标分辨率：Lanczos 等比放大到目标像素量。
-        返回 (上传路径, 临时文件或 None)；无 PIL 或已达标时原样返回。"""
+    def _prepare_img2img_input(self, image_path, workflow, target_width=None, target_height=None):
+        """Return (upload_path, tmp_path).  With explicit target w/h the image is
+        resized to that exact size (PIL required); otherwise small images are
+        upscaled towards the workflow's base latent pixel count when PIL exists."""
+        explicit = bool(target_width and target_height)
         try:
             from PIL import Image as PILImage
         except ImportError:
+            if explicit:
+                raise ValueError("当前环境缺少 Pillow，无法按指定宽高处理图生图输入")
             return image_path, None
         try:
             with PILImage.open(image_path) as im:
                 w, h = im.size
-                target = self._img2img_target_pixels(workflow)
-                if not target or w * h >= target * 0.9:
-                    return image_path, None
-                scale = (target / (w * h)) ** 0.5
-                nw = max(8, round(w * scale / 8) * 8)
-                nh = max(8, round(h * scale / 8) * 8)
+                if explicit:
+                    nw, nh = int(target_width), int(target_height)
+                    if (w, h) == (nw, nh):
+                        return image_path, None
+                else:
+                    target = self._img2img_target_pixels(workflow)
+                    if not target or w * h >= target * 0.9:
+                        return image_path, None
+                    scale = (target / float(w * h)) ** 0.5
+                    nw = max(8, int(round(w * scale / 8.0)) * 8)
+                    nh = max(8, int(round(h * scale / 8.0)) * 8)
                 up = im.convert("RGB").resize((nw, nh), PILImage.LANCZOS)
                 base = getattr(self, "data_dir", None)
-                import tempfile
-                folder = base if base else pathlib_Path(tempfile.gettempdir())
+                folder = Path(base) if base else Path(tempfile.gettempdir())
                 folder.mkdir(parents=True, exist_ok=True)
                 tmp = folder / f"redraw_upscale_{os.urandom(4).hex()}.png"
                 up.save(tmp, format="PNG")
-                logger.info(f"[ComfyUI] img2img 输入过小（{w}x{h}），已放大到 {nw}x{nh} 以匹配工作流分辨率")
+                logger.info(f"[ComfyUI] img2img 输入预处理：{w}x{h} -> {nw}x{nh}" + ("（指定宽高）" if explicit else ""))
                 return str(tmp), tmp
+        except ValueError:
+            raise
         except Exception as exc:
+            if explicit:
+                raise ValueError(f"图生图输入图片处理失败：{exc}")
             logger.warning(f"[ComfyUI] img2img 输入预处理失败，使用原图: {exc}")
             return image_path, None
+
     def _find_native_image_node(self, workflow):
-        """工作流自带且唯一的 LoadImage 节点 id；没有或多个则返回 None。"""
-        load_ids = [
-            str(nid)
-            for nid, node in workflow.items()
-            if isinstance(node, dict) and str(node.get("class_type", "")) == "LoadImage"
-        ]
-        if len(load_ids) == 1:
-            return load_ids[0]
-        if len(load_ids) > 1:
-            logger.info(f"[ComfyUI] 工作流含 {len(load_ids)} 个 LoadImage 节点，退回通用 img2img 改造")
+        graph = self._analyze(workflow)
+        ids = graph.get("image_input_ids") or []
+        if len(ids) == 1:
+            return ids[0]
+        if len(ids) > 1:
+            logger.info(f"[ComfyUI] 工作流含 {len(ids)} 个 LoadImage 节点，退回通用 img2img 改造")
         return None
 
     def _find_vae_node_id(self, workflow):
-        """Locate the node that provides the VAE for image encoding.
-
-        Preference order: the node referenced by a VAEDecode-family "vae" input,
-        otherwise the first VAELoader. Returns a node id string or None."""
+        """Locate the node that provides the VAE for image encoding."""
         decode_vae = None
         vae_loaders = []
         for nid, node in workflow.items():
@@ -2035,32 +2637,55 @@ class ComfyUI:
             v = (node.get("inputs") or {}).get("vae")
             if isinstance(v, list) and len(v) == 2:
                 decode_vae = str(v[0])
-        if decode_vae:
+        if decode_vae and decode_vae in workflow:
             return decode_vae
         if vae_loaders:
             return vae_loaders[0]
         return None
 
-    def _apply_img2img(self, workflow, image_name, denoise):
-        """Convert a loaded text-to-image workflow into image-to-image in place.
+    def _denoise_for_advanced(self, value):
+        try:
+            d = float(value)
+        except (TypeError, ValueError):
+            d = 0.55
+        if not math.isfinite(d):
+            d = 0.55
+        return max(0.0, min(1.0, d))
 
-        Adds a LoadImage + VAEEncode pair and repoints every KSampler/
-        KSamplerAdvanced latent_image input at the encoded latent, lowering
-        denoise so the original image survives. Returns
-        (sampler_count, error_message); sampler_count 0 means not eligible."""
-        sampler_ids = []
-        for nid, node in workflow.items():
-            if not isinstance(node, dict):
-                continue
-            ct = str(node.get("class_type", ""))
-            inputs = node.get("inputs")
-            if not isinstance(inputs, dict):
-                continue
-            if ct in ("KSampler", "KSamplerAdvanced") and "latent_image" in inputs:
-                sampler_ids.append(str(nid))
-        if not sampler_ids:
-            return 0, "当前工作流没有 KSampler/KSamplerAdvanced 采样节点，无法改造成图生图"
-        vae_id = self._find_vae_node_id(workflow)
+    @staticmethod
+    def _is_advanced_sampler_node(node):
+        """Match standard and custom wrapper classes derived from KSamplerAdvanced."""
+        if not isinstance(node, dict):
+            return False
+        class_type = str(node.get("class_type") or "").strip().lower()
+        return "ksampleradvanced" in class_type
+
+    @staticmethod
+    def _advanced_start_step(inputs, denoise_val):
+        steps = inputs.get("steps")
+        try:
+            steps = int(steps) if _is_number(steps) and int(steps) > 0 else 20
+        except (TypeError, ValueError):
+            steps = 20
+        if denoise_val >= 1.0:
+            start = 0
+        else:
+            start = int(round((1.0 - denoise_val) * steps))
+        return max(0, min(steps, start))
+
+    def _apply_img2img(self, workflow, image_name, denoise):
+        """Convert a base txt2img workflow into img2img in place.
+
+        Rewires ONLY base sampler latent_image inputs to a new LoadImage+VAEEncode
+        pair; secondary samplers (refiner / hires stages) keep their links.
+        KSampler gets denoise; KSamplerAdvanced gets add_noise=enable and
+        start_at_step=round((1-d)*steps).  Returns (count, error_message).
+        """
+        graph = self._analyze(workflow)
+        base_ids = graph.get("base_sampler_ids") or []
+        if not base_ids:
+            return 0, "当前工作流没有可作为首段的 KSampler/KSamplerAdvanced 采样节点，无法改造成图生图"
+        vae_id = graph.get("vae_node_id") or self._find_vae_node_id(workflow)
         if not vae_id:
             return 0, "当前工作流找不到 VAE 来源节点（VAELoader 或解码节点的 vae 输入），无法改造成图生图"
         load_id = "comfybot_img_load"
@@ -2074,20 +2699,77 @@ class ComfyUI:
             "class_type": "VAEEncode",
             "inputs": {"pixels": [load_id, 0], "vae": [vae_id, 0]},
         }
+        denoise_val = self._denoise_for_advanced(denoise)
+        for sid in base_ids:
+            node = workflow.get(sid)
+            if not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            inputs["latent_image"] = [encode_id, 0]
+            if "denoise" in inputs and not is_link(inputs.get("denoise")):
+                inputs["denoise"] = denoise_val
+            elif self._is_advanced_sampler_node(node):
+                inputs["add_noise"] = "enable"
+                inputs["start_at_step"] = self._advanced_start_step(inputs, denoise_val)
+                if "noise_seed" not in inputs:
+                    inputs["noise_seed"] = random.randint(1, 999999999999999)
+        return len(base_ids), None
+
+    def _apply_native_denoise(self, workflow, denoise):
+        """Native img2img workflow: write redraw strength into ONLY base samplers."""
         try:
-            denoise_val = max(0.0, min(1.0, float(denoise)))
+            value = float(denoise)
         except (TypeError, ValueError):
-            denoise_val = 0.55
-        for sid in sampler_ids:
-            node = workflow[sid]
-            node["inputs"]["latent_image"] = [encode_id, 0]
-            if "denoise" in node["inputs"]:
-                node["inputs"]["denoise"] = denoise_val
-        return len(sampler_ids), None
+            return 0
+        if not math.isfinite(value):
+            return 0
+        value = max(0.0, min(1.0, value))
+        graph = self._analyze(workflow)
+        count = 0
+        for sid in graph.get("base_sampler_ids") or []:
+            node = workflow.get(sid)
+            if not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            if "denoise" in inputs and not is_link(inputs.get("denoise")):
+                inputs["denoise"] = value
+                count += 1
+            elif self._is_advanced_sampler_node(node):
+                inputs["add_noise"] = "enable"
+                inputs["start_at_step"] = self._advanced_start_step(inputs, value)
+                count += 1
+        return count
+
+    def _inject_native_prompt(self, workflow, prompt):
+        """Write an edit instruction into a native image-to-image node."""
+        text = str(prompt or "").strip()
+        if not text:
+            return ""
+        for nid, node in workflow.items():
+            if not isinstance(node, dict):
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                continue
+            class_type = str(node.get("class_type") or "")
+            if _is_sampler_class(class_type, inputs) or class_type in ("CLIPTextEncode", "VAEDecode", "VAEEncode"):
+                continue
+            if not any(key in inputs for key in ("image", "image1", "images", "pixels", "latent_image")):
+                continue
+            for key in ("prompt", "text", "text_positive"):
+                if isinstance(inputs.get(key), str) or (key in inputs and not is_link(inputs.get(key))):
+                    inputs[key] = text
+                    logger.info(f"[ComfyUI] 原生图生图：描述写入节点 {nid}.{key}（{class_type}）")
+                    return str(nid)
+        return ""
 
     async def upload_image(self, image_path):
-        """Upload a local image into ComfyUI input directory.
-
+        """Upload a local image into ComfyUI input dir with a deterministic
+        content-hash file name (comfybot_<sha256[:16]><ext>, overwrite=true).
         Returns (server_filename, error_message)."""
         try:
             with open(image_path, "rb") as fp:
@@ -2097,39 +2779,31 @@ class ComfyUI:
         suffix = Path(image_path).suffix.lower()
         if suffix not in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"):
             suffix = ".png"
-        name = "comfybot_" + "".join(random.choice("0123456789abcdef") for _ in range(8)) + suffix
+        digest = hashlib.sha256(data).hexdigest()[:16]
+        name = f"comfybot_{digest}{suffix}"
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._new_client_session() as session:
                 form = aiohttp.FormData()
                 form.add_field("image", data, filename=name, content_type="application/octet-stream")
                 form.add_field("overwrite", "true")
                 async with session.post(f"{self.url}/upload/image", data=form) as resp:
-                    if resp.status != 200:
-                        return None, f"上传图片失败: HTTP {resp.status}"
-                    res = await resp.json()
-                    return res.get("name") or name, None
+                    if getattr(resp, "status", 0) != 200:
+                        return None, f"上传图片失败: HTTP {getattr(resp, 'status', '?')}"
+                    _, res = await self._read_response_body(resp)
+                    if isinstance(res, dict):
+                        return res.get("name") or name, None
+                    return name, None
         except Exception as e:
-            return None, f"上传图片报错: {e}"
-
-    # 各产品线默认的空潜空间节点类名，按优先级排列；探测不到就取第一个。
-    _LATENT_CLASS_TABLE = {
-        "sd15": ("EmptyLatentImage",),
-        "sdxl": ("EmptyLatentImage",),
-        "anime": ("EmptyLatentImage", "EmptySD3LatentImage"),
-        "anima": ("EmptyLatentImage", "EmptySD3LatentImage"),
-        "moss": ("EmptyFlux2LatentImage", "EmptySD3LatentImage", "EmptyLatentImage"),
-    }
-    _LATENT_CLASS_FALLBACK = ("EmptySD3LatentImage", "EmptyLatentImage", "EmptyFlux2LatentImage")
+            return None, self._record_error(f"上传图片报错: {type(e).__name__}: {e}")
 
     def _sampler_node_ids(self, workflow):
-        """能挂潜空间的采样节点 id（KSampler / KSamplerAdvanced）。"""
         ids = []
         for nid, node in workflow.items():
             if not isinstance(node, dict):
                 continue
             class_type = str(node.get("class_type", ""))
             inputs = node.get("inputs")
-            if isinstance(inputs, dict) and class_type in ("KSampler", "KSamplerAdvanced") and "latent_image" in inputs:
+            if isinstance(inputs, dict) and _is_sampler_class(class_type, inputs) and "latent_image" in inputs:
                 ids.append(str(nid))
         return ids
 
@@ -2145,12 +2819,9 @@ class ComfyUI:
         return ids
 
     def _latent_size(self, workflow, width=None, height=None, image_path=None):
-        """0% 生成用的宽高：显式参数 → 原图尺寸 → 工作流像素量取方形 → 1024。"""
-        def _align(value):
-            return max(256, int(round(float(value) / 8.0)) * 8)
-
-        if width and height:
-            return _align(width), _align(height)
+        """Size for a freshly created empty latent (validated against limits)."""
+        if width is not None or height is not None:
+            return self.validate_dimensions(width, height, workflow=workflow)
         if image_path:
             try:
                 from PIL import Image as PILImage
@@ -2158,26 +2829,33 @@ class ComfyUI:
                 with PILImage.open(image_path) as im:
                     w, h = im.size
                     if w and h:
-                        return _align(w), _align(h)
+                        return self._fit_to_limits(w, h)
             except Exception as exc:
                 logger.debug(f"[ComfyUI] 0% 力度读取原图尺寸失败，改用工作流默认值: {exc}")
         target_px = self._img2img_target_pixels(workflow)
+        max_side = int(getattr(self, "max_side", DEFAULT_MAX_SIDE))
+        max_pixels = int(getattr(self, "max_pixels", DEFAULT_MAX_PIXELS))
         if target_px:
-            side = _align(max(256.0, float(target_px) ** 0.5))
-            return side, side
-        return 1024, 1024
+            side = int(round(max(256.0, float(target_px) ** 0.5) / 8.0) * 8)
+            try:
+                return validate_dimensions(side, side, multiple=8, max_side=max_side, max_pixels=max_pixels)
+            except ValueError:
+                pass
+        try:
+            return validate_dimensions(1024, 1024, multiple=8, max_side=max_side, max_pixels=max_pixels)
+        except ValueError:
+            return (min(512, max_side), min(512, max_side))
 
     async def _latent_class_available(self, session, class_type):
-        """探测 ComfyUI 是否有该节点类；网络异常返回 None（按乐观处理）。"""
         cached = self._latent_class_cache.get(class_type)
         if cached is not None:
             return cached
         try:
-            async with session.get(f"{self.url}/object_info/{class_type}") as resp:
-                if resp.status != 200:
+            async with session.get(f"{self.url}/object_info/{quote(str(class_type))}") as resp:
+                if getattr(resp, "status", 0) != 200:
                     self._latent_class_cache[class_type] = False
                     return False
-                data = await resp.json()
+                _, data = await self._read_response_body(resp)
                 ok = isinstance(data, dict) and bool(data.get(class_type))
                 self._latent_class_cache[class_type] = ok
                 return ok
@@ -2185,18 +2863,21 @@ class ComfyUI:
             logger.warning(f"[ComfyUI] 探测节点类 {class_type} 失败，按可用处理: {exc}")
             return None
 
-    # 16 通道潜空间的模型特征：qwen-image / flux / sd3 / krea 系列都用它。
+    _LATENT_CLASS_TABLE = {
+        "sd15": ("EmptyLatentImage",),
+        "sdxl": ("EmptyLatentImage",),
+        "anime": ("EmptyLatentImage", "EmptySD3LatentImage"),
+        "anima": ("EmptyLatentImage", "EmptySD3LatentImage"),
+        "moss": ("EmptyFlux2LatentImage", "EmptySD3LatentImage", "EmptyLatentImage"),
+    }
+    _LATENT_CLASS_FALLBACK = ("EmptySD3LatentImage", "EmptyLatentImage", "EmptyFlux2LatentImage")
+
     _LATENT16_MARKERS = re.compile(
         r"qwen|flux|sd3|krea|hidream|chroma|lumina|kolors|seedream|wan|hunyuan", re.I
     )
     _LATENT4_MARKERS = re.compile(r"sd15|sd1[._-]?5|sdxl|sd[._-]?xl|anything|pony|illustrious|noobai", re.I)
 
     def _workflow_latent_candidates(self, workflow):
-        """按工作流里实际加载的 VAE / UNet 名称判断潜空间格式。
-
-        工作流文件名常带画风词（Anything、Anime），不足以判断通道数；模型与 VAE
-        的路径才是可靠线索。返回候选类名元组，判断不出时返回 None。
-        """
         clues = []
         for node in workflow.values():
             if not isinstance(node, dict):
@@ -2227,7 +2908,7 @@ class ComfyUI:
             family = self._model_family(self._workflow_label(workflow_file))
             candidates = self._LATENT_CLASS_TABLE.get(family) or self._LATENT_CLASS_FALLBACK
         try:
-            async with aiohttp.ClientSession() as session:
+            async with self._new_client_session(timeout_total=min(getattr(self, "remote_request_timeout", 30), 10)) as session:
                 for class_type in candidates:
                     ok = await self._latent_class_available(session, class_type)
                     if ok is None:
@@ -2239,16 +2920,12 @@ class ComfyUI:
         return candidates[0]
 
     def _img2img_sampler_ids(self, workflow):
-        """图生图的采样阶段：潜空间来自图像编码（VAEEncode 之类）的采样节点。
-
-        原生图生图工作流常有两级采样——先按原图重绘、再细化；只有第一级是图生图
-        语义，第二级的潜空间来自上一级或编辑模型，改它会把中间结果丢掉。
-        找不到图像编码来源时退回全部采样节点。
-        """
-        sampler_ids = self._sampler_node_ids(workflow)
-        encoders = [sid for sid in sampler_ids
-                    if self._latent_source_class(workflow, sid) and "Encode" in self._latent_source_class(workflow, sid)]
-        return encoders or sampler_ids
+        """Base (first-stage) sampler ids from the graph."""
+        graph = self._analyze(workflow)
+        ids = graph.get("base_sampler_ids") or []
+        if ids:
+            return list(ids)
+        return self._sampler_node_ids(workflow)
 
     @staticmethod
     def _latent_source_class(workflow, sampler_id):
@@ -2260,84 +2937,44 @@ class ComfyUI:
         source = workflow.get(str(link[0])) or {}
         return str(source.get("class_type") or "") if isinstance(source, dict) else ""
 
-    def _apply_native_denoise(self, workflow, denoise):
-        """原生图生图工作流：把重绘力度写进图生图采样阶段的 denoise。"""
-        try:
-            value = max(0.0, min(1.0, float(denoise)))
-        except (TypeError, ValueError):
-            return 0
-        count = 0
-        for sid in self._img2img_sampler_ids(workflow):
-            inputs = workflow[sid].get("inputs")
-            if isinstance(inputs, dict) and "denoise" in inputs:
-                inputs["denoise"] = value
-                count += 1
-        return count
+    async def _ensure_txt2img_latent(self, workflow, workflow_file: str = None, width=None,
+                                     height=None, image_path=None):
+        """Make base sampler(s) start from an empty latent (denoise=0 branch).
 
-    def _inject_native_prompt(self, workflow, prompt):
-        """原生图生图工作流：把用户描述写进编辑指令节点，而不是静默丢弃。
-
-        只认同时带图像输入（image / image1 / pixels）与文本输入
-        （prompt / text / text_positive）的节点，避免误改采样器或解码器。
+        Only base samplers are rewired; secondary stages keep their links.
+        Returns (latent_id, error_message).
         """
-        text = str(prompt or "").strip()
-        if not text:
-            return ""
-        for nid, node in workflow.items():
-            if not isinstance(node, dict):
-                continue
-            inputs = node.get("inputs")
-            if not isinstance(inputs, dict):
-                continue
-            class_type = str(node.get("class_type") or "")
-            if class_type in ("KSampler", "KSamplerAdvanced", "CLIPTextEncode", "VAEDecode", "VAEEncode"):
-                continue
-            has_image = any(key in inputs for key in ("image", "image1", "images", "pixels", "latent_image"))
-            if not has_image:
-                continue
-            for key in ("prompt", "text", "text_positive"):
-                if isinstance(inputs.get(key), str):
-                    inputs[key] = text
-                    logger.info(f"[ComfyUI] 原生图生图：描述写入节点 {nid}.{key}（{class_type}）")
-                    return str(nid)
-        return ""
-
-    async def _ensure_txt2img_latent(self, workflow, workflow_file: str = None, width=None, height=None,
-                                     image_path=None):
-        """0% 力度（不重绘）时让采样器改为从空潜空间生成。
-
-        通用工作流的采样器本来就接在空潜空间上，原样返回；原生图生图工作流
-        （自带 LoadImage + VAEEncode，如 K2 图生三次元）没有空潜空间，这里补
-        一个 ``Empty*Latent*`` 节点并把采样器指过去，``denoise`` 归 1.0。
-        返回 (潜空间节点 id, 错误信息)。
-        """
-        sampler_ids = self._sampler_node_ids(workflow)
-        if not sampler_ids:
+        graph = self._analyze(workflow)
+        base_ids = graph.get("base_sampler_ids") or self._sampler_node_ids(workflow)
+        if not base_ids:
             return None, "当前工作流没有 KSampler/KSamplerAdvanced 采样节点，无法按 0% 力度（不重绘）生成"
-        empties = self._empty_latent_node_ids(workflow)
+        empties = list(graph.get("base_latent_ids") or [])
+        for eid in self._empty_latent_node_ids(workflow):
+            if eid not in empties:
+                empties.append(eid)
 
-        def _latent_source(sid):
-            link = workflow[sid]["inputs"].get("latent_image")
-            if isinstance(link, list) and len(link) == 2:
-                return str(link[0]), workflow.get(str(link[0])) or {}
-            return "", {}
+        def _latent_src(sid):
+            node = workflow.get(sid)
+            ins = node.get("inputs") if isinstance(node, dict) and isinstance(node.get("inputs"), dict) else {}
+            link = ins.get("latent_image")
+            src = _link_src(link)
+            return src, (workflow.get(src) if src else None) or {}
 
-        # 只有「潜空间来自图像编码」的采样器才是图生图的采样阶段，需要改成从空
-        # 潜空间起步；后续细化阶段（潜空间来自上一级采样或编辑模型的输出）保持
-        # 原样，否则会把已经画好的中间结果又丢掉。
-        targets = [sid for sid in sampler_ids
-                   if _latent_source(sid)[0] not in empties
-                   and "Encode" in str(_latent_source(sid)[1].get("class_type") or "")]
+        targets = []
+        for sid in base_ids:
+            src, src_node = _latent_src(sid)
+            cls = str(src_node.get("class_type") or "") if isinstance(src_node, dict) else ""
+            if src and ("Encode" in cls or (graph.get("encode_image_ids") and src in graph.get("encode_image_ids", []))):
+                targets.append(sid)
         if not targets:
-            targets = [sid for sid in sampler_ids if _latent_source(sid)[0] not in empties]
+            targets = [sid for sid in base_ids if _latent_src(sid)[0] not in set(empties)]
         if not targets:
-            # 采样器本来就接在空潜空间上，0% 与文生图等价，无需改造。
             return (empties[0] if empties else None), None
 
         latent_id = empties[0] if empties else None
         if latent_id is None:
-            class_type = await self._pick_latent_class(workflow, workflow_file)
             w, h = self._latent_size(workflow, width, height, image_path)
+            class_type = await self._pick_latent_class(workflow, workflow_file)
             latent_id = "comfybot_empty_latent"
             while latent_id in workflow:
                 latent_id += "x"
@@ -2346,303 +2983,60 @@ class ComfyUI:
                 "inputs": {"width": w, "height": h, "batch_size": 1},
             }
             logger.info(f"[ComfyUI] 0% 力度补空潜空间节点 {latent_id} ({class_type}) {w}x{h}")
+        elif width is not None or height is not None:
+            tw, th = self.validate_dimensions(width, height, workflow=workflow)
+            node = workflow.get(latent_id)
+            ins = node.get("inputs") if isinstance(node, dict) and isinstance(node.get("inputs"), dict) else None
+            if ins is not None and _is_number(ins.get("width")) and _is_number(ins.get("height")):
+                ins["width"], ins["height"] = tw, th
         for sid in targets:
-            inputs = workflow[sid]["inputs"]
-            inputs["latent_image"] = [latent_id, 0]
-            if "denoise" in inputs:
-                inputs["denoise"] = 1.0
-        return latent_id, None
-
-    async def generate_img2img(
-        self,
-        prompt,
-        image_path,
-        denoise=0.55,
-        lora_selections=None,
-        return_metadata=False,
-        workflow_file: str = None,
-        model_override: dict = None,
-        cancel_event=None,
-        width: int = None,
-        height: int = None,
-    ):
-        """Generate with an input image and optionally return model metadata.
-
-        ``workflow_file`` 为空时沿用全局当前工作流（QQ 指令与既有调用方零改动）；
-        WebUI 图生图页可以传自己的文件名，不影响文生图正在用的工作流。
-        ``model_override`` 形如 {"node_id": "2", "model_name": "x.safetensors"}，
-        只改本次提交用的工作流副本，不写回文件。
-        ``denoise`` 支持 0.0~1.0 全区间：0 表示不重绘（跳过原图与 VAEEncode，
-        按文生图用所选模型生成），1 表示完全重画（原图细节不保留）。
-        """
-        metadata = {"models": []}
-        resolved_wf = None
-        try:
-            resolved_wf = self._resolve_workflow_path(workflow_file)
-        except ValueError as e:
-            return (None, str(e), metadata) if return_metadata else (None, str(e))
-        metadata["workflow"] = resolved_wf.name
-
-        def _result(image, error):
-            return (image, error, metadata) if return_metadata else (image, error)
-
-        try:
-            workflow = self._load_workflow(workflow_file)
-        except Exception as e:
-            return _result(None, str(e))
-        if model_override:
-            try:
-                self._apply_model_override(workflow, model_override)
-            except ValueError as exc:
-                return _result(None, str(exc))
-            metadata["model_override"] = dict(model_override)
-
-        denoise_value = 0.55
-        try:
-            denoise_value = float(denoise)
-        except (TypeError, ValueError):
-            denoise_value = 0.55
-        native_image_id = self._find_native_image_node(workflow)
-        effective_output_id = self.output_id
-        if denoise_value <= 0:
-            # 0% 力度 = 不重绘：采样器改用空潜空间从零生成。原生图生图工作流
-            # （自带 LoadImage，如 K2 图生三次元）的原图仍在条件链路上，所以照旧
-            # 上传并把图填进它自己的 LoadImage 节点，只是不再编码成采样潜空间。
-            resolved_loras = (
-                self.resolve_lora_selections(lora_selections, workflow_file) if self.lora_control_enabled else []
-            )
-            if native_image_id:
-                up_name, err = await self.upload_image(image_path)
-                if not up_name:
-                    return _result(None, err)
-                node_inputs = workflow[native_image_id].setdefault("inputs", {})
-                node_inputs["image"] = up_name
-                try:
-                    _, _, effective_output_id = self._inject_params(
-                        workflow, None, None, write_prompt=False, workflow_file=workflow_file
-                    )
-                except ValueError as exc:
-                    return _result(None, str(exc))
-                self._inject_native_prompt(workflow, prompt)
-                logger.info(f"[ComfyUI] img2img: 原生模式 0% 力度，参考图填入 LoadImage 节点 {native_image_id}")
-            else:
-                if str(prompt or "").strip():
-                    prompt, injected_hints = self._inject_selected_lora_prompt_hints(str(prompt or ""), resolved_loras)
-                    if injected_hints:
-                        logger.info(f"[ComfyUI] injected LoRA prompt hints: {', '.join(injected_hints)}")
-                else:
-                    # 描述留空时保留工作流自带的提示词文本。
-                    prompt = None
-                try:
-                    _, _, effective_output_id = self._inject_params(
-                        workflow, prompt, resolved_loras, workflow_file=workflow_file
-                    )
-                except ValueError as exc:
-                    return _result(None, str(exc))
-            latent_id, latent_err = await self._ensure_txt2img_latent(
-                workflow, workflow_file, width=width, height=height, image_path=image_path
-            )
-            if latent_err:
-                return _result(None, latent_err)
-            self._apply_size_override(workflow, width, height)
-            logger.info(f"[ComfyUI] img2img: denoise=0 不重绘，采样器改用空潜空间 {latent_id} 从零生成")
-        else:
-            upload_src, upscale_tmp = image_path, None
-            if not native_image_id:
-                upload_src, upscale_tmp = self._prepare_img2img_input(image_path, workflow)
-            try:
-                up_name, err = await self.upload_image(upload_src)
-                if not up_name:
-                    return _result(None, err)
-            finally:
-                if upscale_tmp:
-                    try:
-                        os.remove(upscale_tmp)
-                    except OSError:
-                        pass
-            if native_image_id:
-                # 原生图生图工作流（自带 LoadImage，如 K2 图生三次元）：把图片填进
-                # 工作流自带的输入节点，保留其潜空间链路，但重绘力度与用户描述要生效，
-                # 否则 100% 也还是工作流自带的 0.18（等于「轻微调整」而非完全重画）。
-                node_inputs = workflow[native_image_id].setdefault("inputs", {})
-                node_inputs["image"] = up_name
-                logger.info(f"[ComfyUI] img2img: 原生模式，图片填入 LoadImage 节点 {native_image_id}")
-                _, _, effective_output_id = self._inject_params(
-                    workflow, None, None, write_prompt=False, workflow_file=workflow_file
-                )
-                self._inject_native_prompt(workflow, prompt)
-                applied = self._apply_native_denoise(workflow, denoise)
-                logger.info(f"[ComfyUI] img2img: 原生模式 denoise={denoise} 写入 {applied} 个采样节点")
-            else:
-                resolved_loras = (
-                    self.resolve_lora_selections(lora_selections, workflow_file) if self.lora_control_enabled else []
-                )
-                if str(prompt or "").strip():
-                    prompt, injected_hints = self._inject_selected_lora_prompt_hints(str(prompt or ""), resolved_loras)
-                    if injected_hints:
-                        logger.info(f"[ComfyUI] injected LoRA prompt hints: {', '.join(injected_hints)}")
-                else:
-                    # 描述留空时保留工作流自带的提示词文本。
-                    prompt = None
-                try:
-                    _, _, effective_output_id = self._inject_params(
-                        workflow, prompt, resolved_loras, workflow_file=workflow_file
-                    )
-                except ValueError as exc:
-                    return _result(None, str(exc))
-
-                self._apply_size_override(workflow, width, height)
-
-                sampler_count, conv_err = self._apply_img2img(workflow, up_name, denoise)
-                if conv_err:
-                    return _result(None, conv_err)
-                logger.info(f"[ComfyUI] img2img: uploaded={up_name} denoise={denoise} samplers={sampler_count}")
-
-        if return_metadata:
-            metadata["models"] = self._extract_generation_models(workflow)
-
-        client_id = str(random.randint(100000, 999999))
-        async with aiohttp.ClientSession() as session:
-            payload = {"prompt": workflow, "client_id": client_id}
-            try:
-                async with session.post(f"{self.url}/prompt", json=payload) as resp:
-                    if resp.status != 200:
-                        return _result(None, f"连接 ComfyUI 失败: {resp.status}")
-                    res_json = await resp.json()
-                    prompt_id = res_json.get("prompt_id")
-            except Exception as e:
-                return _result(None, f"请求报错: {str(e)}")
-
-            deadline = time.monotonic() + self.gen_timeout
-            while time.monotonic() < deadline:
-                await asyncio.sleep(1)
-                if cancel_event is not None and cancel_event.is_set():
-                    await self._abort_prompt(session, prompt_id)
-                    logger.info(f"[ComfyUI] 任务已取消 prompt_id={prompt_id}")
-                    return _result(None, self.CANCELED_MESSAGE)
-                try:
-                    async with session.get(f"{self.url}/history/{prompt_id}") as h_resp:
-                        if h_resp.status != 200:
-                            continue
-                        history = await h_resp.json()
-                except Exception:
-                    continue
-
-                if prompt_id in history:
-                    entry = history.get(prompt_id) or {}
-                    status = entry.get("status") or {}
-                    if status.get("status_str") == "error":
-                        return _result(None, f"工作流执行失败: {status.get('messages') or '未知错误'}")
-                    outputs = entry.get("outputs", {})
-                    img_info = None
-
-                    if effective_output_id and effective_output_id in outputs:
-                        imgs = outputs[effective_output_id].get("images", [])
-                        if imgs:
-                            img_info = imgs[0]
-
-                    if not img_info:
-                        for node_out in outputs.values():
-                            if "images" in node_out and node_out["images"]:
-                                img_info = node_out["images"][0]
-                                break
-
-                    if img_info:
-                        fname = img_info["filename"]
-                        sfolder = img_info["subfolder"]
-                        itype = img_info["type"]
-                        img_url = f"{self.url}/view?filename={fname}&subfolder={sfolder}&type={itype}"
-
-                        async with session.get(img_url) as img_res:
-                            if img_res.status == 200:
-                                return _result(await img_res.read(), None)
-                            return _result(None, "下载图片失败")
-
-                    return _result(None, "工作流执行完成，但未找到输出图片")
-
-            return _result(None, f"生成超时（已等待 {self.gen_timeout} 秒仍未完成，可在插件配置 workflow_settings.timeout_seconds 调大）")
-
-    _ASPECT_RATIO_LABELS = (
-        (1, 1, "1:1 (Square)"),
-        (2, 3, "2:3 (Portrait Photo)"),
-        (3, 2, "3:2 (Photo)"),
-        (3, 4, "3:4 (Portrait Standard)"),
-        (4, 3, "4:3 (Standard)"),
-        (9, 16, "9:16 (Portrait Widescreen)"),
-        (16, 9, "16:9 (Widescreen)"),
-        (21, 9, "21:9 (Ultrawide)"),
-    )
-
-    @classmethod
-    def _exact_aspect_ratio(cls, width: int, height: int) -> str:
-        """宽高比精确命中枚举返回枚举串，否则返回「自定义」。
-
-        ComfyUI 端部分节点校验 aspect_ratio 与 width/height 的一致性：
-        写「最接近」的枚举会被判非法，所以这里只认精确匹配（a*h == b*w）。
-        """
-        if height:
-            for a, b, label in cls._ASPECT_RATIO_LABELS:
-                if width * b == height * a:
-                    return label
-        return "自定义"
-
-    async def _abort_prompt(self, session, prompt_id: str) -> None:
-        """取消 ComfyUI 侧的任务：先从队列删掉，再对正在执行的任务发 interrupt。"""
-        if not prompt_id:
-            return
-        try:
-            async with session.post(f"{self.url}/queue", json={"delete": [prompt_id]}) as resp:
-                await resp.read()
-        except Exception as exc:
-            logger.debug(f"[ComfyUI] 从队列移除任务失败 {prompt_id}: {exc}")
-        try:
-            async with session.post(f"{self.url}/interrupt", json={}) as resp:
-                await resp.read()
-        except Exception as exc:
-            logger.debug(f"[ComfyUI] 中断当前任务失败 {prompt_id}: {exc}")
-
-    def _apply_size_override(self, workflow: dict, width: int = None, height: int = None) -> int:
-        """把出图尺寸写入工作流的 Latent 尺寸节点。
-
-        目标节点：class_type 含 latent/params 且 inputs 里 width/height 都是
-        数字字面量（非连线）的节点，如 EmptyLatentImage / EmptySD3LatentImage。
-        显式传入 width/height（如 /画 指令末尾的分辨率）时优先使用；否则在
-        image_size.enabled 开启时使用配置值；两者都没有则不修改（工作流默认）。
-        改写时遵守节点 inputs.multiple 的取整要求（向下取整到该倍数，缺省 8），
-        并同步 inputs.aspect_ratio：宽高比精确命中枚举（如 9:16 (Portrait
-        Widescreen)）则写枚举串，否则写「自定义」，否则部分自定义节点校验
-        会直接报错。返回更新的节点数。
-        """
-        if width is not None and height is not None:
-            target_w, target_h = int(width), int(height)
-            source = "指令参数"
-        elif getattr(self, "size_override_enabled", False):
-            target_w, target_h = self.size_width, self.size_height
-            source = "配置覆盖"
-        else:
-            return 0
-        updated = 0
-        for node_id, node in (workflow or {}).items():
+            node = workflow.get(sid)
             if not isinstance(node, dict):
-                continue
-            cls = str(node.get("class_type", "")).lower()
-            if "latent" not in cls and "params" not in cls:
                 continue
             inputs = node.get("inputs")
             if not isinstance(inputs, dict):
                 continue
-            w, h = inputs.get("width"), inputs.get("height")
-            if not isinstance(w, (int, float)) or isinstance(w, bool):
+            inputs["latent_image"] = [latent_id, 0]
+            if "denoise" in inputs and not is_link(inputs.get("denoise")):
+                inputs["denoise"] = 1.0
+            elif self._is_advanced_sampler_node(node):
+                inputs["add_noise"] = "enable"
+                inputs["start_at_step"] = 0
+        return latent_id, None
+
+    def _apply_size_override(self, workflow: dict, width: int = None, height: int = None) -> int:
+        """Write target size into graph-identified base latent source nodes only
+        (never LatentUpscale / sampling-downstream nodes)."""
+        graph = self._analyze(workflow)
+        latent_ids = [nid for nid in (graph.get("base_latent_ids") or []) if isinstance(workflow.get(nid), dict)]
+        if width is not None or height is not None:
+            target_w, target_h = self.validate_dimensions(width, height, workflow=workflow)
+            source = "指令参数"
+        elif getattr(self, "size_override_enabled", False):
+            target_w, target_h = validate_dimensions(
+                self.size_width, self.size_height, multiple=DEFAULT_MULTIPLE,
+                max_side=getattr(self, "max_side", DEFAULT_MAX_SIDE),
+                max_pixels=getattr(self, "max_pixels", DEFAULT_MAX_PIXELS),
+            )
+            source = "配置覆盖"
+        else:
+            return 0
+        updated = 0
+        for node_id in latent_ids:
+            node = workflow.get(node_id)
+            inputs = node.get("inputs") if isinstance(node, dict) else None
+            if not isinstance(inputs, dict):
                 continue
-            if not isinstance(h, (int, float)) or isinstance(h, bool):
+            w, h = inputs.get("width"), inputs.get("height")
+            if not (_is_number(w) and _is_number(h)):
                 continue
             step = inputs.get("multiple")
-            if isinstance(step, (int, float)) and not isinstance(step, bool) and int(step) >= 2:
-                step = int(step)
-            else:
-                step = 8
-            new_w = max(step, (int(target_w) // step) * step)
-            new_h = max(step, (int(target_h) // step) * step)
+            step = int(step) if _is_number(step) and int(step) >= 2 else DEFAULT_MULTIPLE
+            new_w, new_h = validate_dimensions(
+                target_w, target_h, multiple=step,
+                max_side=getattr(self, "max_side", DEFAULT_MAX_SIDE),
+                max_pixels=getattr(self, "max_pixels", DEFAULT_MAX_PIXELS),
+            )
             new_ratio = self._exact_aspect_ratio(new_w, new_h)
             inputs["width"] = new_w
             inputs["height"] = new_h
@@ -2656,112 +3050,516 @@ class ComfyUI:
             )
         return updated
 
-    async def generate(self, prompt, lora_selections=None, img_width=None, img_height=None, apply_lora_selections=False, return_metadata=False, cancel_event=None):
-        """Generate an image with the current workflow.
+    # ------------------------------------------------------------------
+    # HTTP response helpers / submit + poll
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _error_detail(data, text, limit=600):
+        parts = []
+        if isinstance(data, dict):
+            err = data.get("error")
+            if isinstance(err, dict):
+                m = err.get("message") or err.get("type") or ""
+                d = err.get("details") or ""
+                s = str(m).strip()
+                if d and str(d).strip() != s:
+                    s += f"（{d}）"
+                if s:
+                    parts.append(s)
+            elif isinstance(err, str) and err.strip():
+                parts.append(err.strip())
+            ne = data.get("node_errors")
+            if isinstance(ne, dict):
+                for nid, info in list(ne.items())[:5]:
+                    if not isinstance(info, dict):
+                        continue
+                    cls = info.get("class_type") or ""
+                    errs = info.get("errors") or []
+                    msgs = []
+                    if isinstance(errs, list):
+                        for e in errs[:3]:
+                            if isinstance(e, dict):
+                                mm = e.get("message") or e.get("type") or ""
+                                dd = e.get("details") or ""
+                                msgs.append(str(mm) + (f": {dd}" if dd else ""))
+                            elif isinstance(e, str):
+                                msgs.append(e)
+                    label = f"节点 {nid}" + (f"（{cls}）" if cls else "")
+                    parts.append(label + (": " + "; ".join(msgs) if msgs else ""))
+        if not parts and text:
+            parts.append(str(text).strip()[:200])
+        return "；".join(p for p in parts if p)[:limit]
 
-        img_width/img_height 为指令显式分辨率，优先于 image_size 配置覆盖；
-        两者都未提供且配置覆盖未开启时保持工作流默认分辨率。
-        apply_lora_selections 仅允许调用方显式启用本次生成 LoRA 选择。
-        return_metadata 为历史记录调用方返回本次提交的模型快照，默认保持二元组兼容。
+    async def _safe_abort(self, session, prompt_id):
+        if not prompt_id:
+            return
+        try:
+            await self.cancel_prompt(prompt_id, session=session)
+        except Exception as exc:
+            logger.debug(f"[ComfyUI] 定向取消失败 {prompt_id}: {exc}")
+
+    async def _submit_and_poll(self, session, workflow, *, timeout, cancel_event=None,
+                               output_id=None, fetch_image=True, timeout_name="生成"):
+        """POST /prompt and poll /history for one submission.
+
+        Shared by generate, generate_img2img and generate_tag_reverse.  Returns a
+        dict: {ok, image, error, prompt_id, canceled, entry}.
         """
-        metadata = {"models": []}
+        outcome = {"ok": False, "image": None, "error": None, "prompt_id": None, "canceled": False, "entry": None}
+        if cancel_event is not None and cancel_event.is_set():
+            outcome["canceled"] = True
+            outcome["error"] = self.CANCELED_MESSAGE
+            return outcome
+        client_id = str(random.randint(100000, 999999))
+        payload = {"prompt": workflow, "client_id": client_id}
+        try:
+            async with session.post(f"{self.url}/prompt", json=payload) as resp:
+                status = getattr(resp, "status", 0)
+                text, data = await self._read_response_body(resp)
+        except Exception as exc:
+            outcome["error"] = self._record_error(f"连接 ComfyUI 失败: {type(exc).__name__}: {exc}")
+            return outcome
+        if status != 200:
+            detail = self._error_detail(data, text)
+            if status == 400:
+                error = f"ComfyUI 校验失败（HTTP 400）" + (f": {detail}" if detail else "")
+            else:
+                error = f"ComfyUI 返回 HTTP {status}" + (f": {detail}" if detail else "")
+            outcome["error"] = self._record_error(error)
+            return outcome
+        if not isinstance(data, dict):
+            outcome["error"] = self._record_error(f"ComfyUI 提交响应无法解析: {str(text or '')[:200]}")
+            return outcome
+        prompt_id = data.get("prompt_id")
+        if not prompt_id:
+            detail = self._error_detail(data, text)
+            error = "ComfyUI 未返回 prompt_id" + (f": {detail}" if detail else "")
+            outcome["error"] = self._record_error(error)
+            return outcome
+        prompt_id = str(prompt_id)
+        outcome["prompt_id"] = prompt_id
+        self._remember_prompt_id(prompt_id)
+
+        try:
+            timeout_val = float(timeout)
+        except (TypeError, ValueError):
+            timeout_val = float(getattr(self, "gen_timeout", 1800) or 1800)
+        deadline = time.monotonic() + max(0.0, timeout_val)
+        last_error = None
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                await self._safe_abort(session, prompt_id)
+                outcome["canceled"] = True
+                outcome["error"] = self.CANCELED_MESSAGE
+                logger.info(f"[ComfyUI] 任务已取消 prompt_id={prompt_id}")
+                return outcome
+            if time.monotonic() >= deadline:
+                break
+            await asyncio.sleep(1)
+            try:
+                async with session.get(f"{self.url}/history/{quote(prompt_id)}") as h_resp:
+                    if getattr(h_resp, "status", 200) != 200:
+                        continue
+                    _, h_data = await self._read_response_body(h_resp)
+            except Exception as exc:
+                last_error = exc
+                continue
+            if not isinstance(h_data, dict) or prompt_id not in h_data:
+                continue
+            entry = h_data.get(prompt_id) or {}
+            if not isinstance(entry, dict):
+                entry = {}
+            entry_status = entry.get("status") or {}
+            if isinstance(entry_status, dict) and entry_status.get("status_str") == "error":
+                outcome["error"] = self._record_error(
+                    f"工作流执行失败: {str(entry_status.get('messages') or '未知错误')[:400]}"
+                )
+                return outcome
+            outcome["entry"] = entry
+            if not fetch_image:
+                outcome["ok"] = True
+                return outcome
+            outputs = entry.get("outputs", {}) or {}
+            if not isinstance(outputs, dict):
+                outputs = {}
+            img_info = None
+            if output_id and str(output_id) in outputs:
+                node_out = outputs.get(str(output_id))
+                if isinstance(node_out, dict):
+                    imgs = node_out.get("images") or []
+                    if isinstance(imgs, list) and imgs:
+                        img_info = imgs[0]
+            if not img_info:
+                for node_out in outputs.values():
+                    if isinstance(node_out, dict) and node_out.get("images"):
+                        img_info = node_out["images"][0]
+                        break
+            if img_info:
+                fname = img_info.get("filename", "")
+                sfolder = img_info.get("subfolder", "")
+                itype = img_info.get("type", "output")
+                query = urlencode({"filename": fname, "subfolder": sfolder, "type": itype})
+                img_url = f"{self.url}/view?{query}"
+                try:
+                    async with session.get(img_url) as img_res:
+                        if getattr(img_res, "status", 0) == 200:
+                            read_fn = getattr(img_res, "read", None)
+                            if read_fn is not None:
+                                try:
+                                    outcome["image"] = await read_fn()
+                                except Exception:
+                                    _, raw = await self._read_response_body(img_res)
+                                    outcome["image"] = raw if isinstance(raw, (bytes, bytearray)) else b""
+                            outcome["ok"] = True
+                            return outcome
+                        outcome["error"] = self._record_error(
+                            f"下载图片失败: HTTP {getattr(img_res, 'status', '?')}"
+                        )
+                        return outcome
+                except Exception as exc:
+                    outcome["error"] = self._record_error(f"下载图片失败: {type(exc).__name__}: {exc}")
+                    return outcome
+            outcome["error"] = self._record_error("工作流执行完成，但未找到输出图片")
+            return outcome
+
+        await self._safe_abort(session, prompt_id)
+        if last_error is not None:
+            error = f"请求报错: {type(last_error).__name__}: {last_error}（已请求取消该任务 prompt_id={prompt_id}）"
+        elif timeout_name == "生成":
+            error = (
+                f"生成超时（已等待 {int(timeout_val)} 秒仍未完成，已请求取消该任务；"
+                "可在插件配置 workflow_settings.timeout_seconds 调大）"
+            )
+        else:
+            error = f"{timeout_name}超时（已等待 {int(timeout_val)} 秒仍未完成，已请求取消该任务）"
+        outcome["error"] = self._record_error(error)
+        return outcome
+
+    def _apply_prompt_hints(self, prompt, resolved_loras):
+        text = str(prompt or "")
+        if not text.strip():
+            return "", []
+        text2, hints = self._inject_selected_lora_prompt_hints(text, resolved_loras)
+        if hints:
+            logger.info(f"[ComfyUI] injected LoRA prompt hints: {', '.join(hints)}")
+        return text2, hints
+
+    # ------------------------------------------------------------------
+    # txt2img / img2img generation
+    # ------------------------------------------------------------------
+    async def generate_img2img(self, prompt, image_path, denoise=0.55, lora_selections=None,
+                               return_metadata=False, workflow_file=None, model_override=None,
+                               cancel_event=None, width=None, height=None,
+                               apply_lora_selections=False, generation_params=None):
+        """Generate with an input image; returns (image, error[, metadata]).
+
+        LoRA selections / trigger hints / width-height / generation params all
+        apply consistently in native and generic (encode) branches and at both
+        denoise==0 and denoise>0.  Width/height (explicit or size override) resize
+        the input image for denoise>0 and rewrite base latent nodes for denoise==0.
+        """
+        started = time.monotonic()
+        metadata = {
+            "models": [], "prompt_id": None, "elapsed": 0.0, "mode": None,
+            "denoise": None, "size": {"width": None, "height": None}, "loras": [], "params": {},
+        }
 
         def _result(image, error):
+            metadata["elapsed"] = round(time.monotonic() - started, 3)
+            if error:
+                metadata["error"] = error
             return (image, error, metadata) if return_metadata else (image, error)
 
-        client_id = str(random.randint(100000, 999999))
         try:
-            workflow = self._load_workflow()
-        except Exception as e:
-            return _result(None, str(e))
-
-        allow_lora_selections = self.lora_control_enabled or bool(apply_lora_selections)
-        resolved_loras = self.resolve_lora_selections(lora_selections) if allow_lora_selections else []
-        prompt, injected_hints = self._inject_selected_lora_prompt_hints(str(prompt or ""), resolved_loras)
-
-        if injected_hints:
-            logger.info(f"[ComfyUI] injected LoRA prompt hints: {', '.join(injected_hints)}")
-
-        try:
-            self._inject_params(
-                workflow, prompt, resolved_loras, apply_lora_selections=bool(apply_lora_selections)
-            )
+            resolved_wf = self._resolve_workflow_path(workflow_file)
         except ValueError as exc:
+            return _result(None, self._record_error(str(exc)))
+        metadata["workflow"] = resolved_wf.name
+        try:
+            workflow = self._load_workflow(workflow_file)
+        except Exception as exc:
             return _result(None, str(exc))
-
-        self._apply_size_override(workflow, img_width, img_height)
-        if return_metadata:
-            metadata["models"] = self._extract_generation_models(workflow)
-
-        async with aiohttp.ClientSession() as session:
-            payload = {"prompt": workflow, "client_id": client_id}
+        if model_override:
             try:
-                async with session.post(f"{self.url}/prompt", json=payload) as resp:
-                    if resp.status != 200:
-                        return _result(None, f"连接 ComfyUI 失败: {resp.status}")
-                    res_json = await resp.json()
-                    prompt_id = res_json.get("prompt_id")
-            except Exception as e:
-                return _result(None, f"请求报错: {str(e)}")
+                self._apply_model_override(workflow, model_override)
+            except ValueError as exc:
+                return _result(None, str(exc))
+            metadata["model_override"] = dict(model_override)
 
-            deadline = time.monotonic() + self.gen_timeout
-            while time.monotonic() < deadline:
-                await asyncio.sleep(1)
+        try:
+            denoise_value = float(denoise)
+        except (TypeError, ValueError):
+            return _result(None, "重绘力度必须为 0..1 的数值")
+        if not math.isfinite(denoise_value):
+            return _result(None, "重绘力度必须为 0..1 的有限数值")
+        denoise_value = min(1.0, max(0.0, denoise_value))
+        metadata["denoise"] = denoise_value
+
+        try:
+            params = normalize_generation_params(generation_params)
+        except ValueError as exc:
+            return _result(None, self._record_error(str(exc)))
+
+        explicit_size = width is not None or height is not None
+        target_w = target_h = None
+        if explicit_size:
+            try:
+                target_w, target_h = self.validate_dimensions(width, height, workflow=workflow)
+            except ValueError as exc:
+                return _result(None, self._record_error(str(exc)))
+
+        graph = self._analyze(workflow)
+        image_ids = graph.get("image_input_ids") or []
+        native_image_id = image_ids[0] if len(image_ids) == 1 else None
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _result(None, self.CANCELED_MESSAGE)
+
+        allow_lora = getattr(self, "lora_control_enabled", False) or bool(apply_lora_selections)
+        try:
+            resolved_loras = (
+                self.resolve_lora_selections(lora_selections, workflow_file)
+                if allow_lora and lora_selections else []
+            )
+        except Exception as exc:
+            logger.warning(f"[ComfyUI] resolve LoRA selections failed: {exc}")
+            resolved_loras = []
+
+        pinfo = {"params": {}, "inherited": {}}
+        applied_loras = []
+        effective_output_id = getattr(self, "output_id", None) or None
+        upload_name = None
+        try:
+            if denoise_value <= 0:
+                if native_image_id:
+                    metadata["mode"] = "native"
+                    if cancel_event is not None and cancel_event.is_set():
+                        return _result(None, self.CANCELED_MESSAGE)
+                    up_name, err = await self.upload_image(image_path)
+                    if not up_name:
+                        return _result(None, err)
+                    upload_name = up_name
+                    node = workflow.get(native_image_id)
+                    if isinstance(node, dict):
+                        node.setdefault("inputs", {})["image"] = up_name
+                    _, _, effective_output_id, pinfo, applied_loras = self._inject_params_ex(
+                        workflow, None, resolved_loras, write_prompt=False,
+                        apply_lora_selections=bool(apply_lora_selections),
+                        workflow_file=workflow_file, generation_params=params,
+                    )
+                    p2, _hints = self._apply_prompt_hints(prompt, resolved_loras)
+                    if p2.strip():
+                        clean_prompt, _removed = self._strip_negative_tags(workflow, p2)
+                        self._inject_native_prompt(workflow, clean_prompt)
+                else:
+                    metadata["mode"] = "txt"
+                    p2, _hints = self._apply_prompt_hints(prompt, resolved_loras)
+                    prompt_arg = p2 if p2.strip() else None
+                    _, _, effective_output_id, pinfo, applied_loras = self._inject_params_ex(
+                        workflow, prompt_arg, resolved_loras, write_prompt=True,
+                        apply_lora_selections=bool(apply_lora_selections),
+                        workflow_file=workflow_file, generation_params=params,
+                    )
+                latent_id, latent_err = await self._ensure_txt2img_latent(
+                    workflow, workflow_file, width=target_w, height=target_h, image_path=image_path
+                )
+                if latent_err:
+                    return _result(None, latent_err)
+                try:
+                    updated = self._apply_size_override(workflow, target_w, target_h)
+                except ValueError as exc:
+                    return _result(None, self._record_error(str(exc)))
+                if explicit_size and updated == 0:
+                    return _result(None, "当前工作流不支持自定义宽高（没有可覆写的基础潜空间节点）")
+                logger.info(
+                    f"[ComfyUI] img2img: denoise=0 不重绘（mode={metadata['mode']}），采样器改用空潜空间 {latent_id}"
+                )
+            else:
+                metadata["mode"] = "native" if native_image_id else "encode"
+                if explicit_size:
+                    resize_target = (target_w, target_h)
+                elif getattr(self, "size_override_enabled", False):
+                    try:
+                        resize_target = validate_dimensions(
+                            self.size_width, self.size_height, multiple=DEFAULT_MULTIPLE,
+                            max_side=getattr(self, "max_side", DEFAULT_MAX_SIDE),
+                            max_pixels=getattr(self, "max_pixels", DEFAULT_MAX_PIXELS),
+                        )
+                    except ValueError as exc:
+                        return _result(None, self._record_error(str(exc)))
+                else:
+                    resize_target = None
                 if cancel_event is not None and cancel_event.is_set():
-                    await self._abort_prompt(session, prompt_id)
-                    logger.info(f"[ComfyUI] 任务已取消 prompt_id={prompt_id}")
                     return _result(None, self.CANCELED_MESSAGE)
                 try:
-                    async with session.get(f"{self.url}/history/{prompt_id}") as h_resp:
-                        if h_resp.status != 200:
-                            continue
-                        history = await h_resp.json()
-                except Exception:
-                    continue
+                    if resize_target:
+                        upload_src, upscale_tmp = self._prepare_img2img_input(
+                            image_path, workflow,
+                            target_width=resize_target[0], target_height=resize_target[1],
+                        )
+                    else:
+                        upload_src, upscale_tmp = self._prepare_img2img_input(image_path, workflow)
+                except ValueError as exc:
+                    return _result(None, self._record_error(str(exc)))
+                src_size = self._image_dimensions(upload_src)
+                try:
+                    up_name, err = await self.upload_image(upload_src)
+                finally:
+                    if upscale_tmp:
+                        try:
+                            os.remove(upscale_tmp)
+                        except OSError:
+                            pass
+                if not up_name:
+                    return _result(None, err)
+                upload_name = up_name
+                if src_size[0] and src_size[1]:
+                    metadata["size"] = {"width": src_size[0], "height": src_size[1]}
+                if native_image_id:
+                    node = workflow.get(native_image_id)
+                    if isinstance(node, dict):
+                        node.setdefault("inputs", {})["image"] = up_name
+                    logger.info(f"[ComfyUI] img2img: 原生模式，图片填入 LoadImage 节点 {native_image_id}")
+                    _, _, effective_output_id, pinfo, applied_loras = self._inject_params_ex(
+                        workflow, None, resolved_loras, write_prompt=False,
+                        apply_lora_selections=bool(apply_lora_selections),
+                        workflow_file=workflow_file, generation_params=params,
+                    )
+                    p2, _hints = self._apply_prompt_hints(prompt, resolved_loras)
+                    if p2.strip():
+                        clean_prompt, _removed = self._strip_negative_tags(workflow, p2)
+                        self._inject_native_prompt(workflow, clean_prompt)
+                    applied = self._apply_native_denoise(workflow, denoise_value)
+                    if applied <= 0:
+                        return _result(None, "当前工作流没有可应用重绘力度的首段采样节点（KSampler/KSamplerAdvanced）")
+                    logger.info(f"[ComfyUI] img2img: 原生模式 denoise={denoise_value} 写入 {applied} 个首段采样节点")
+                else:
+                    p2, _hints = self._apply_prompt_hints(prompt, resolved_loras)
+                    prompt_arg = p2 if p2.strip() else None
+                    _, _, effective_output_id, pinfo, applied_loras = self._inject_params_ex(
+                        workflow, prompt_arg, resolved_loras, write_prompt=True,
+                        apply_lora_selections=bool(apply_lora_selections),
+                        workflow_file=workflow_file, generation_params=params,
+                    )
+                    sampler_count, conv_err = self._apply_img2img(workflow, up_name, denoise_value)
+                    if conv_err:
+                        return _result(None, conv_err)
+                    logger.info(f"[ComfyUI] img2img: uploaded={up_name} denoise={denoise_value} samplers={sampler_count}")
+        except ValueError as exc:
+            return _result(None, self._record_error(str(exc)))
 
-                if prompt_id in history:
-                    entry = history[prompt_id] or {}
-                    status = entry.get("status") or {}
-                    if status.get("status_str") == "error":
-                        return _result(None, f"工作流执行失败: {status.get('messages') or '未知错误'}")
-                    outputs = entry.get("outputs", {})
-                    img_info = None
+        metadata["upload_name"] = upload_name
+        metadata["loras"] = self._format_lora_metadata(resolved_loras, applied_loras)
+        metadata["params"] = dict(pinfo.get("params") or {})
+        metadata["params"]["inherited"] = dict(pinfo.get("inherited") or {})
+        metadata["models"] = self._extract_generation_models(workflow)
+        size_now = self._base_size(workflow)
+        if size_now.get("width") is not None:
+            metadata["size"] = size_now
+        elif metadata.get("size") is None:
+            metadata["size"] = {"width": None, "height": None}
 
-                    if self.output_id and self.output_id in outputs:
-                        imgs = outputs[self.output_id].get("images", [])
-                        if imgs:
-                            img_info = imgs[0]
+        if cancel_event is not None and cancel_event.is_set():
+            return _result(None, self.CANCELED_MESSAGE)
+        try:
+            session_cm = self._new_client_session()
+        except Exception as exc:
+            return _result(None, self._record_error(f"连接 ComfyUI 失败: {exc}"))
+        async with session_cm as session:
+            outcome = await self._submit_and_poll(
+                session, workflow, timeout=getattr(self, "gen_timeout", 1800), cancel_event=cancel_event,
+                output_id=effective_output_id, fetch_image=True,
+            )
+        if outcome.get("prompt_id"):
+            metadata["prompt_id"] = outcome["prompt_id"]
+        if outcome.get("ok"):
+            return _result(outcome.get("image"), None)
+        return _result(None, outcome.get("error") or "图生图失败")
 
-                    if not img_info:
-                        for node_out in outputs.values():
-                            if "images" in node_out and node_out["images"]:
-                                img_info = node_out["images"][0]
-                                break
+    async def generate(self, prompt, lora_selections=None, img_width=None, img_height=None,
+                       apply_lora_selections=False, return_metadata=False, cancel_event=None,
+                       generation_params=None):
+        """Generate an image with the current workflow (txt2img).
 
-                    if img_info:
-                        fname = img_info["filename"]
-                        sfolder = img_info["subfolder"]
-                        itype = img_info["type"]
-                        img_url = f"{self.url}/view?filename={fname}&subfolder={sfolder}&type={itype}"
+        generation_params (seed/steps/cfg/sampler_name/scheduler) are validated
+        and applied to BASE samplers only; secondary stages keep their values.
+        """
+        started = time.monotonic()
+        metadata = {
+            "models": [], "prompt_id": None, "elapsed": 0.0, "mode": "txt", "denoise": 1.0,
+            "size": {"width": None, "height": None}, "loras": [], "params": {},
+        }
 
-                        async with session.get(img_url) as img_res:
-                            if img_res.status == 200:
-                                return _result(await img_res.read(), None)
-                            return _result(None, "下载图片失败")
+        def _result(image, error):
+            metadata["elapsed"] = round(time.monotonic() - started, 3)
+            if error:
+                metadata["error"] = error
+            return (image, error, metadata) if return_metadata else (image, error)
 
-                    return _result(None, "工作流执行完成，但未找到输出图片")
+        try:
+            metadata["workflow"] = self._resolve_workflow_path().name
+        except Exception:
+            metadata["workflow"] = str(getattr(self, "wf_filename", "") or "")
+        try:
+            workflow = self._load_workflow()
+        except Exception as exc:
+            return _result(None, str(exc))
+        try:
+            params = normalize_generation_params(generation_params)
+            if img_width is not None or img_height is not None:
+                img_width, img_height = self.validate_dimensions(img_width, img_height, workflow=workflow)
+        except ValueError as exc:
+            return _result(None, self._record_error(str(exc)))
 
-            return _result(None, f"生成超时（已等待 {self.gen_timeout} 秒仍未完成，可在插件配置 workflow_settings.timeout_seconds 调大）")
+        allow_lora = getattr(self, "lora_control_enabled", False) or bool(apply_lora_selections)
+        resolved_loras = []
+        if allow_lora and lora_selections:
+            try:
+                resolved_loras = self.resolve_lora_selections(lora_selections)
+            except Exception as exc:
+                logger.warning(f"[ComfyUI] resolve LoRA selections failed: {exc}")
+                resolved_loras = []
+        prompt_text, _hints = self._apply_prompt_hints(str(prompt or ""), resolved_loras)
+        try:
+            _, _, effective_output_id, pinfo, applied_loras = self._inject_params_ex(
+                workflow, prompt_text, resolved_loras, write_prompt=True,
+                apply_lora_selections=bool(apply_lora_selections), generation_params=params,
+            )
+            updated = self._apply_size_override(workflow, img_width, img_height)
+        except ValueError as exc:
+            return _result(None, self._record_error(str(exc)))
+        if (img_width is not None or img_height is not None) and updated == 0:
+            return _result(None, self._record_error("当前工作流不支持自定义宽高（没有可覆写的基础潜空间节点）"))
+
+        metadata["loras"] = self._format_lora_metadata(resolved_loras, applied_loras)
+        metadata["params"] = dict(pinfo.get("params") or {})
+        metadata["params"]["inherited"] = dict(pinfo.get("inherited") or {})
+        metadata["models"] = self._extract_generation_models(workflow)
+        metadata["size"] = self._base_size(workflow)
+
+        if cancel_event is not None and cancel_event.is_set():
+            return _result(None, self.CANCELED_MESSAGE)
+        try:
+            session_cm = self._new_client_session()
+        except Exception as exc:
+            return _result(None, self._record_error(f"连接 ComfyUI 失败: {exc}"))
+        async with session_cm as session:
+            outcome = await self._submit_and_poll(
+                session, workflow, timeout=getattr(self, "gen_timeout", 1800), cancel_event=cancel_event,
+                output_id=effective_output_id, fetch_image=True,
+            )
+        if outcome.get("prompt_id"):
+            metadata["prompt_id"] = outcome["prompt_id"]
+        if outcome.get("ok"):
+            return _result(outcome.get("image"), None)
+        return _result(None, outcome.get("error") or "生成失败")
 
     # ------------------------------------------------------------------
-    # 图片反推 tag（image -> danbooru tags）
+    # tag reverse
     # ------------------------------------------------------------------
-    # 取消任务时统一返回的文案，调用方据此判定「已停止」而不是失败
     CANCELED_MESSAGE = "已停止本次任务"
-
     TAG_REVERSE_CLASSIFIER = "DanbooruTagClassifier"
     TAG_REVERSE_TAGGER = "WD14TaggerPlus"
-    # API 模式下这些节点会永久等待前端点「继续」，提交前必须剪掉
     TAG_REVERSE_PAUSE_CLASSES = ("DanbooruTextPassthrough",)
     TAG_REVERSE_CATEGORIES = (
         ("all", "全部标签", 0),
@@ -2798,7 +3596,6 @@ class ComfyUI:
 
     @staticmethod
     def _prune_dependent_nodes(workflow, root_ids):
-        """删掉 root_ids，并递归删掉所有直接或间接依赖它们的节点。"""
         removed = {str(x) for x in root_ids if str(x) in workflow}
         changed = True
         while changed:
@@ -2820,7 +3617,6 @@ class ComfyUI:
         return sorted(removed)
 
     def _tag_reverse_plan(self, workflow, classifier_id):
-        """按工作流实际节点决定要抓取哪些输出通道，返回 (plan, error)。"""
         if classifier_id:
             plan = [
                 (f"comfybot_tagcat_{index}", key, label, index)
@@ -2847,49 +3643,61 @@ class ComfyUI:
             categories.append({"key": key, "label": label, "tags": tags, "text": text.strip()})
         return categories
 
-    async def generate_tag_reverse(self, image_path, workflow_file=None, enable_api_query=None, timeout_seconds=None, cancel_event=None):
-        """对一张本地图片跑反推工作流，返回按类别分好的 tag。
+    async def generate_tag_reverse(self, image_path, workflow_file=None, enable_api_query=None,
+                                   timeout_seconds=None, cancel_event=None, api_query=None):
+        """Reverse-tag a local image; returns (payload, error).
 
-        返回 (payload, error)；payload 含 workflow/image/prompt_id/elapsed/removed_nodes/categories/tags。
+        payload keeps legacy keys (workflow/image/prompt_id/elapsed/removed_nodes/
+        categories/tags) and adds api_query + upload_name.
         """
-        wf_name = str(workflow_file or self.tag_reverse_workflow or "wd_reverse_api.json").strip()
-        wf_path = self.workflow_dir / wf_name
+        wf_name = str(workflow_file or getattr(self, "tag_reverse_workflow", "") or "wd_reverse_api.json").strip()
+        try:
+            wf_path = self._resolve_workflow_path(wf_name)
+        except ValueError as exc:
+            return (None, self._record_error(str(exc)))
         if not wf_path.exists():
             return (None, f"反推工作流不存在: {wf_path}")
         try:
-            with open(wf_path, "r", encoding="utf-8") as f:
-                workflow = json.load(f)
+            workflow = self._read_json_file(wf_path)
         except Exception as e:
             return (None, f"读取反推工作流失败: {e}")
         if not isinstance(workflow, dict) or not workflow:
             return (None, "反推工作流内容为空或不是 API 格式 JSON")
-
         image_node_id = self._find_first_node_id(workflow, "LoadImage")
         if not image_node_id:
             return (None, "反推工作流里没有 LoadImage 节点，无法接收图片")
 
+        if api_query is not None:
+            effective_api_query = bool(api_query)
+        elif enable_api_query is not None:
+            effective_api_query = bool(enable_api_query)
+        else:
+            effective_api_query = bool(getattr(self, "tag_reverse_enable_api_query", False))
+
         start = time.monotonic()
+        if cancel_event is not None and cancel_event.is_set():
+            return (None, self.CANCELED_MESSAGE)
         server_name, up_err = await self.upload_image(str(image_path))
         if up_err or not server_name:
             return (None, up_err or "上传图片失败")
-        workflow[image_node_id].setdefault("inputs", {})["image"] = server_name
+        node = workflow.get(image_node_id)
+        if not isinstance(node, dict):
+            return (None, "反推工作流的 LoadImage 节点结构异常")
+        node.setdefault("inputs", {})["image"] = server_name
 
         classifier_id = self._find_first_node_id(workflow, self.TAG_REVERSE_CLASSIFIER)
         if classifier_id:
             node_inputs = workflow[classifier_id].setdefault("inputs", {})
-            api_query = self.tag_reverse_enable_api_query if enable_api_query is None else bool(enable_api_query)
-            node_inputs["启用API查询"] = bool(api_query)
+            node_inputs["启用API查询"] = bool(effective_api_query)
             node_inputs.setdefault("使用本地数据库", True)
             node_inputs.setdefault("分类模式", "D站模式")
 
         removed = self._prune_dependent_nodes(workflow, self._collect_pause_node_ids(workflow))
         if removed:
             logger.info(f"[ComfyUI] 反推已剪掉暂停节点及其下游: {', '.join(removed)}")
-
         plan, plan_err = self._tag_reverse_plan(workflow, classifier_id)
         if plan_err:
             return (None, plan_err)
-
         source_id = classifier_id or self._find_first_node_id(workflow, self.TAG_REVERSE_TAGGER)
         parsed_plan = []
         for node_id, key, label, index in plan:
@@ -2900,71 +3708,588 @@ class ComfyUI:
             }
             parsed_plan.append((node_id, key, label))
 
-        limit = float(timeout_seconds or self.tag_reverse_timeout or self.gen_timeout)
-        client_id = str(random.randint(100000, 999999))
-        async with aiohttp.ClientSession() as session:
-            payload = {"prompt": workflow, "client_id": client_id}
+        try:
+            limit = float(timeout_seconds) if timeout_seconds is not None else float(
+                getattr(self, "tag_reverse_timeout", 600) or getattr(self, "gen_timeout", 600) or 600
+            )
+        except (TypeError, ValueError):
+            limit = float(getattr(self, "tag_reverse_timeout", 600) or 600)
+        if not math.isfinite(limit) or limit <= 0:
+            limit = float(getattr(self, "tag_reverse_timeout", 600) or 600)
+
+        if cancel_event is not None and cancel_event.is_set():
+            return (None, self.CANCELED_MESSAGE)
+        try:
+            session_cm = self._new_client_session()
+        except Exception as exc:
+            return (None, self._record_error(f"连接 ComfyUI 失败: {exc}"))
+        async with session_cm as session:
+            outcome = await self._submit_and_poll(
+                session, workflow, timeout=limit, cancel_event=cancel_event,
+                fetch_image=False, timeout_name="反推",
+            )
+        if not outcome.get("ok"):
+            return (None, outcome.get("error") or "反推失败")
+        entry = outcome.get("entry") or {}
+        outputs = entry.get("outputs", {}) or {}
+        if not isinstance(outputs, dict):
+            outputs = {}
+        categories = self._parse_tagcat_outputs(outputs, parsed_plan)
+        if not any(item["tags"] for item in categories):
+            for node_out in outputs.values():
+                values = node_out.get("text") if isinstance(node_out, dict) else None
+                raw = ""
+                if isinstance(values, list) and values:
+                    raw = str(values[0] or "")
+                elif isinstance(values, str):
+                    raw = values
+                if raw.strip():
+                    categories = [{
+                        "key": "all", "label": "全部标签",
+                        "tags": [t.strip() for t in re.split(r",\s*", raw) if t.strip()],
+                        "text": raw.strip(),
+                    }]
+                    break
+        payload = {
+            "workflow": wf_path.name,
+            "image": server_name,
+            "upload_name": server_name,
+            "prompt_id": outcome.get("prompt_id"),
+            "elapsed": round(time.monotonic() - start, 2),
+            "removed_nodes": removed,
+            "categories": categories,
+            "tags": categories[0]["tags"] if categories else [],
+            "api_query": bool(effective_api_query),
+        }
+        return (payload, None)
+
+    # ------------------------------------------------------------------
+    # queue / system status / targeted cancel
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _queue_ids(items):
+        ids = []
+        if not isinstance(items, (list, tuple)):
+            return ids
+        for item in items:
+            pid = None
+            if isinstance(item, (list, tuple)) and len(item) >= 2:
+                pid = item[1]
+            elif isinstance(item, dict):
+                pid = item.get("prompt_id")
+            if pid not in (None, ""):
+                ids.append(str(pid))
+        return ids
+
+    @staticmethod
+    def _empty_queue(error=""):
+        return {
+            "online": False, "running": 0, "pending": 0, "running_ids": [], "pending_ids": [],
+            "own_running": 0, "own_pending": 0, "error": error,
+        }
+
+    async def _read_queue_from_session(self, session):
+        async with session.get(f"{self.url}/queue") as resp:
+            if getattr(resp, "status", 0) != 200:
+                return None, f"读取队列失败: HTTP {getattr(resp, 'status', '?')}"
+            _, data = await self._read_response_body(resp)
+        if not isinstance(data, dict):
+            return None, "读取队列失败: 返回内容无法解析"
+        running_raw = data.get("queue_running") or []
+        pending_raw = data.get("queue_pending") or []
+        running_ids = self._queue_ids(running_raw)
+        pending_ids = self._queue_ids(pending_raw)
+        running_n = max(len(running_ids), len(running_raw) if isinstance(running_raw, list) else 0)
+        pending_n = max(len(pending_ids), len(pending_raw) if isinstance(pending_raw, list) else 0)
+        known = set(getattr(self, "_known_prompt_ids", None) or ())
+        return {
+            "online": True,
+            "running": running_n,
+            "pending": pending_n,
+            "running_ids": running_ids,
+            "pending_ids": pending_ids,
+            "own_running": sum(1 for pid in running_ids if pid in known),
+            "own_pending": sum(1 for pid in pending_ids if pid in known),
+            "error": "",
+        }, None
+
+    async def get_remote_queue(self, session=None) -> dict:
+        """GET /queue -> counts and own-task counts.  Never raises."""
+        async def _run(sess):
             try:
-                async with session.post(f"{self.url}/prompt", json=payload) as resp:
-                    body = await resp.text()
-                    if resp.status != 200:
-                        return (None, f"提交反推任务失败: HTTP {resp.status} {body[:200]}")
-                    try:
-                        res_json = json.loads(body)
-                    except Exception:
-                        return (None, f"提交反推任务失败: 返回内容无法解析 {body[:200]}")
-            except Exception as e:
-                return (None, f"请求报错: {e}")
+                info, err = await self._read_queue_from_session(sess)
+                if err:
+                    return self._empty_queue(self._record_error(err))
+                return info
+            except Exception as exc:
+                return self._empty_queue(self._record_error(f"读取 ComfyUI 队列失败: {type(exc).__name__}: {exc}"))
 
-            prompt_id = res_json.get("prompt_id")
-            if not prompt_id:
-                node_errors = res_json.get("node_errors") or {}
-                if node_errors:
-                    return (None, f"反推工作流校验失败: {str(node_errors)[:400]}")
-                return (None, f"提交反推任务失败: 未返回 prompt_id {str(res_json)[:200]}")
+        if session is not None:
+            return await _run(session)
+        try:
+            async with self._new_client_session(timeout_total=min(getattr(self, "remote_request_timeout", 30), 5)) as sess:
+                return await _run(sess)
+        except Exception as exc:
+            return self._empty_queue(self._record_error(f"读取 ComfyUI 队列失败: {type(exc).__name__}: {exc}"))
 
-            deadline = time.monotonic() + limit
-            while time.monotonic() < deadline:
-                await asyncio.sleep(1)
-                if cancel_event is not None and cancel_event.is_set():
-                    await self._abort_prompt(session, prompt_id)
-                    logger.info(f"[ComfyUI] 反推任务已取消 prompt_id={prompt_id}")
-                    return (None, self.CANCELED_MESSAGE)
+    async def get_system_status(self) -> dict:
+        """GET /system_stats + /queue (<=5s each).  Never raises."""
+        result = {
+            "online": False, "version": "",
+            "system": {
+                "os": None, "python_version": None, "pytorch_version": None,
+                "ram_total": None, "ram_free": None, "comfyui_version": None,
+            },
+            "devices": [],
+            "queue": self._empty_queue(),
+            "recent_errors": [],
+            "error": "",
+        }
+        timeout = min(getattr(self, "remote_request_timeout", 30), 5)
+        stats_error = ""
+        try:
+            async with self._new_client_session(timeout_total=timeout) as session:
                 try:
-                    async with session.get(f"{self.url}/history/{prompt_id}") as h_resp:
-                        if h_resp.status != 200:
-                            continue
-                        history = await h_resp.json()
-                except Exception:
-                    continue
+                    async with session.get(f"{self.url}/system_stats") as resp:
+                        status = getattr(resp, "status", 0)
+                        if status == 200:
+                            _, data = await self._read_response_body(resp)
+                            if isinstance(data, dict):
+                                sys_conf = data.get("system") if isinstance(data.get("system"), dict) else {}
+                                system = result["system"]
+                                system["os"] = sys_conf.get("os")
+                                system["python_version"] = sys_conf.get("python_version")
+                                system["pytorch_version"] = sys_conf.get("pytorch_version")
+                                system["ram_total"] = sys_conf.get("ram_total")
+                                system["ram_free"] = sys_conf.get("ram_free")
+                                system["comfyui_version"] = sys_conf.get("comfyui_version")
+                                result["version"] = str(sys_conf.get("comfyui_version") or "")
+                                devices = []
+                                raw_devices = data.get("devices") if isinstance(data.get("devices"), list) else []
+                                for idx, dev in enumerate(raw_devices):
+                                    if not isinstance(dev, dict):
+                                        continue
+                                    devices.append({
+                                        "index": dev.get("index", idx),
+                                        "name": dev.get("name"),
+                                        "type": dev.get("type"),
+                                        "vram_total": dev.get("vram_total"),
+                                        "vram_free": dev.get("vram_free"),
+                                    })
+                                result["devices"] = devices
+                                result["online"] = True
+                            else:
+                                stats_error = "system_stats 返回无法解析"
+                        else:
+                            stats_error = f"system_stats 返回 HTTP {status}"
+                except Exception as exc:
+                    stats_error = f"{type(exc).__name__}: {exc}"
+                try:
+                    queue_info = await self.get_remote_queue(session=session)
+                except Exception as exc:
+                    queue_info = self._empty_queue(f"{type(exc).__name__}: {exc}")
+                result["queue"] = queue_info
+                if queue_info.get("online"):
+                    result["online"] = True
+                elif not stats_error:
+                    stats_error = queue_info.get("error") or "ComfyUI 未响应"
+        except Exception as exc:
+            stats_error = f"{type(exc).__name__}: {exc}"
+            result["queue"] = self._empty_queue(str(exc))
 
-                if prompt_id in history:
-                    entry = history[prompt_id] or {}
-                    status = entry.get("status") or {}
-                    if status.get("status_str") == "error":
-                        return (None, f"反推执行失败: {status.get('messages') or '未知错误'}")
-                    outputs = entry.get("outputs", {}) or {}
-                    categories = self._parse_tagcat_outputs(outputs, parsed_plan)
-                    if not any(item["tags"] for item in categories):
-                        for node_out in outputs.values():
-                            values = node_out.get("text") if isinstance(node_out, dict) else None
-                            if isinstance(values, list) and values:
-                                raw = str(values[0] or "")
-                                categories = [{
-                                    "key": "all",
-                                    "label": "全部标签",
-                                    "tags": [t.strip() for t in re.split(r",\s*", raw) if t.strip()],
-                                    "text": raw.strip(),
-                                }]
-                                break
-                    return ({
-                        "workflow": wf_name,
-                        "image": server_name,
-                        "prompt_id": prompt_id,
-                        "elapsed": round(time.monotonic() - start, 2),
-                        "removed_nodes": removed,
-                        "categories": categories,
-                        "tags": categories[0]["tags"] if categories else [],
-                    }, None)
+        if not result["online"]:
+            result["error"] = self._record_error(f"无法连接 ComfyUI: {stats_error or '服务未响应'}")
+        elif stats_error and not result["version"]:
+            result["error"] = self._redact(stats_error)
+        result["recent_errors"] = list(getattr(self, "_recent_errors", None) or [])[-10:]
+        return result
 
-            return (None, f"反推超时（已等待 {int(limit)} 秒仍未完成）")
+    async def _cancel_prompt_with_session(self, session, pid):
+        try:
+            info, err = await self._read_queue_from_session(session)
+            if err:
+                self._record_error(err)
+                return False
+            running_ids = info.get("running_ids") or []
+            pending_ids = info.get("pending_ids") or []
+            # history check: already finished -> no-op
+            try:
+                async with session.get(f"{self.url}/history/{quote(pid)}") as h_resp:
+                    if getattr(h_resp, "status", 200) == 200:
+                        _, h_data = await self._read_response_body(h_resp)
+                        if isinstance(h_data, dict) and pid in h_data:
+                            hist = h_data.get(pid) or {}
+                            st = (hist.get("status") or {}) if isinstance(hist, dict) else {}
+                            status_str = st.get("status_str") if isinstance(st, dict) else ""
+                            if status_str in ("success", "error") and pid not in running_ids:
+                                return False
+            except Exception:
+                pass
+            if pid in running_ids:
+                async with session.post(f"{self.url}/interrupt", json={"prompt_id": pid}) as resp:
+                    await self._drain_response(resp)
+                    return getattr(resp, "status", 0) == 200
+            if pid in pending_ids:
+                async with session.post(f"{self.url}/queue", json={"delete": [pid]}) as resp:
+                    await self._drain_response(resp)
+                    return getattr(resp, "status", 0) == 200
+            return False
+        except Exception as exc:
+            self._record_error(f"取消任务失败 {pid}: {type(exc).__name__}: {exc}")
+            return False
+
+    async def cancel_prompt(self, prompt_id, session=None) -> bool:
+        """Targeted cancel: never sends a global (empty-body) /interrupt.
+
+        running -> POST /interrupt {"prompt_id": pid}; pending -> POST /queue
+        {"delete": [pid]}; already finished or unknown -> no-op False. Never raises.
+        """
+        pid = str(prompt_id or "").strip()
+        if not pid:
+            return False
+        if session is not None:
+            try:
+                return await self._cancel_prompt_with_session(session, pid)
+            except Exception as exc:
+                self._record_error(f"取消任务失败 {pid}: {type(exc).__name__}: {exc}")
+                return False
+        try:
+            async with self._new_client_session(timeout_total=min(getattr(self, "remote_request_timeout", 30), 10)) as sess:
+                return await self._cancel_prompt_with_session(sess, pid)
+        except Exception as exc:
+            self._record_error(f"取消任务失败 {pid}: {type(exc).__name__}: {exc}")
+            return False
+
+    async def _abort_prompt(self, session, prompt_id: str) -> None:
+        """Legacy wrapper: targeted cancel via cancel_prompt (never global interrupt)."""
+        await self.cancel_prompt(prompt_id, session=session)
+
+    # ------------------------------------------------------------------
+    # generation context / capabilities
+    # ------------------------------------------------------------------
+    async def _fetch_sampler_options(self):
+        names, scheds = [], []
+        timeout = min(getattr(self, "remote_request_timeout", 30), 5)
+        try:
+            async with self._new_client_session(timeout_total=timeout) as session:
+                for cls in ("KSampler", "KSamplerAdvanced"):
+                    try:
+                        async with session.get(f"{self.url}/object_info/{cls}") as resp:
+                            if getattr(resp, "status", 0) != 200:
+                                continue
+                            _, data = await self._read_response_body(resp)
+                        for key, bucket in (("sampler_name", names), ("scheduler", scheds)):
+                            for choice in self._object_info_choices(data, cls, key):
+                                if choice not in bucket:
+                                    bucket.append(choice)
+                    except Exception:
+                        continue
+        except Exception:
+            pass
+        if not names:
+            names = list(FALLBACK_SAMPLER_NAMES)
+        if not scheds:
+            scheds = list(FALLBACK_SCHEDULERS)
+        return {"sampler_names": names, "schedulers": scheds}
+
+    def _capabilities(self, workflow_file, graph):
+        lora = bool((graph.get("supports") or {}).get("lora"))
+        try:
+            ctx = self.get_lora_runtime_context(workflow_file)
+            lora = bool(ctx.get("supported"))
+        except Exception:
+            pass
+        return {
+            "lora": lora,
+            "width_height": bool(graph.get("base_latent_ids")),
+            "img2img": bool(graph.get("base_sampler_ids")),
+        }
+
+    async def get_generation_context(self, workflow_file=None) -> dict:
+        """Workflow sampler defaults, controls, options, size and capabilities."""
+        label = self._workflow_label(workflow_file)
+        result = {
+            "workflow": label,
+            "params": {"seed": None, "steps": None, "cfg": None, "sampler_name": None, "scheduler": None},
+            "controls": {"seed": False, "steps": False, "cfg": False, "sampler_name": False, "scheduler": False},
+            "samplers": [],
+            "options": {"sampler_names": list(FALLBACK_SAMPLER_NAMES), "schedulers": list(FALLBACK_SCHEDULERS)},
+            "size": {"width": None, "height": None},
+            "capabilities": {"lora": False, "width_height": False, "img2img": False},
+            "graph": analyze_workflow_graph({}),
+        }
+        try:
+            workflow = self._load_workflow(workflow_file)
+        except Exception as exc:
+            result["error"] = str(exc)
+            return result
+        graph = self._analyze(workflow)
+        result["graph"] = graph
+        views = self._sampler_views(workflow, graph)
+        params, controls = self._sampler_defaults(workflow, graph, views)
+        result["params"] = params
+        result["controls"] = controls
+        result["samplers"] = [self._public_sampler_view(v) for v in views]
+        result["size"] = self._base_size(workflow, graph)
+        result["capabilities"] = self._capabilities(workflow_file, graph)
+        result["options"] = await self._fetch_sampler_options()
+        return result
+
+    def analyze_workflow(self, workflow_file: str = None, workflow_data=None,
+                         input_node_id: str = None, negative_node_id: str = None,
+                         output_node_id: str = None) -> dict:
+        """Graph analysis for one workflow file, or for an inline dict / JSON text.
+
+        analyze_workflow(workflow_file="x.json") / analyze_workflow(workflow_data=dict)
+        returns the analyze() structure plus "workflow" (name or "inline").
+        """
+        inline = workflow_data is not None
+        label = self._workflow_label(workflow_file) if (workflow_file or not inline) else "inline"
+
+        def _fail(message, wf_label):
+            out = analyze_workflow_graph({})
+            out["workflow"] = wf_label
+            out["error"] = message
+            return out
+
+        wf = None
+        if inline:
+            if isinstance(workflow_data, dict):
+                wf = workflow_data
+            elif isinstance(workflow_data, str):
+                text = workflow_data.lstrip("\ufeff").strip()
+                try:
+                    wf = json.loads(text)
+                except Exception as exc:
+                    return _fail(f"工作流 JSON 解析失败: {exc}", label or "inline")
+            else:
+                return _fail("工作流内容不是 API 格式 JSON 对象", label or "inline")
+        else:
+            try:
+                wf = self._load_workflow(workflow_file)
+            except Exception as exc:
+                return _fail(str(exc), label)
+        if not isinstance(wf, dict) or not wf:
+            return _fail("工作流内容为空或不是 API 格式 JSON", label or "inline")
+        in_id = input_node_id if input_node_id not in (None, "") else getattr(self, "input_id", None)
+        neg_id = negative_node_id if negative_node_id not in (None, "") else getattr(self, "neg_node_id", None)
+        out_id = output_node_id if output_node_id not in (None, "") else getattr(self, "output_id", None)
+        result = WorkflowGraphAnalyzer(
+            wf, input_id=in_id, neg_node_id=neg_id, output_id=out_id
+        ).analyze()
+        result["workflow"] = label or "inline"
+        return result
+
+    # ------------------------------------------------------------------
+    # preflight
+    # ------------------------------------------------------------------
+    async def preflight(self, workflow_file=None, prompt=None, lora_selections=None,
+                        generation_params=None, width=None, height=None, img2img=False) -> dict:
+        """Validate workflow, prompt, LoRA, size, params and ComfyUI availability.
+
+        Never raises.  ok == not blocking; blocking is true when errors exist or
+        ComfyUI is offline.
+        """
+        label = self._workflow_label(workflow_file)
+        errors, warnings = [], []
+        missing_nodes, missing_models, node_errors = [], [], []
+        graph = analyze_workflow_graph({})
+        size = {"width": None, "height": None}
+        params_out = {"seed": None, "steps": None, "cfg": None, "sampler_name": None, "scheduler": None}
+        caps = {"lora": False, "width_height": False, "img2img": False}
+        workflow = None
+        try:
+            workflow = self._load_workflow(workflow_file)
+        except Exception as exc:
+            errors.append(f"读取工作流失败：{exc}")
+        if workflow is not None:
+            graph = self._analyze(workflow)
+            caps = self._capabilities(workflow_file, graph)
+            views = self._sampler_views(workflow, graph)
+            base_params, _controls = self._sampler_defaults(workflow, graph, views)
+            params_out.update(base_params)
+            size = self._base_size(workflow, graph)
+
+            text = "" if prompt is None else str(prompt).strip()
+            if not text:
+                if img2img:
+                    warnings.append("提示词为空，将沿用工作流自带提示词")
+                else:
+                    errors.append("提示词不能为空")
+            elif len(text) > MAX_PROMPT_LENGTH:
+                errors.append(f"提示词过长（最多 {MAX_PROMPT_LENGTH} 字符）")
+
+            if lora_selections:
+                try:
+                    ctx = self.get_lora_runtime_context(workflow_file)
+                    if not ctx.get("supported"):
+                        errors.append("当前工作流不支持 LoRA 选择")
+                    else:
+                        resolved = self.resolve_lora_selections(lora_selections, workflow_file)
+                        matched = {
+                            self._normalize_lora_key(item.get("requested_name") or item.get("name"))
+                            for item in resolved if isinstance(item, dict) and not item.get("control")
+                        }
+                        unresolved = []
+                        requested_count = 0
+                        for sel in lora_selections:
+                            if not isinstance(sel, dict):
+                                continue
+                            nm = str(sel.get("name") or "").strip()
+                            if not nm:
+                                continue
+                            if sel.get("control") == "clear_defaults" or (
+                                self._normalize_lora_key(nm) == self._normalize_lora_key(LORA_CLEAR_DEFAULTS_TOKEN)
+                            ):
+                                continue
+                            requested_count += 1
+                            if self._normalize_lora_key(nm) not in matched:
+                                unresolved.append(nm)
+                        if unresolved:
+                            errors.append("以下 LoRA 在当前工作流中不可用：" + "、".join(unresolved[:5]))
+                        if requested_count > getattr(self, "max_lora_count", 4):
+                            warnings.append(f"LoRA 数量超过上限，仅前 {getattr(self, 'max_lora_count', 4)} 个生效")
+                except Exception as exc:
+                    errors.append(f"LoRA 选择校验失败：{exc}")
+
+            try:
+                norm_params = normalize_generation_params(generation_params)
+                if norm_params:
+                    if not graph.get("base_sampler_ids"):
+                        errors.append("当前工作流不含可覆写的采样器参数: " + ", ".join(norm_params.keys()))
+                    else:
+                        base_ids = graph.get("base_sampler_ids") or []
+                        for key in norm_params:
+                            if key == "seed":
+                                has = any(
+                                    isinstance(workflow.get(sid), dict)
+                                    and isinstance(workflow[sid].get("inputs"), dict)
+                                    and (
+                                        ("seed" in workflow[sid]["inputs"] and not is_link(workflow[sid]["inputs"]["seed"]))
+                                        or ("noise_seed" in workflow[sid]["inputs"] and not is_link(workflow[sid]["inputs"]["noise_seed"]))
+                                    )
+                                    for sid in base_ids
+                                ) or any(
+                                    isinstance(nd, dict) and str(nd.get("class_type") or "") == "RandomNoise"
+                                    and isinstance(nd.get("inputs"), dict) and "noise_seed" in nd["inputs"]
+                                    and not is_link(nd["inputs"]["noise_seed"])
+                                    for nd in workflow.values()
+                                )
+                            else:
+                                has = any(
+                                    isinstance(workflow.get(sid), dict)
+                                    and isinstance(workflow[sid].get("inputs"), dict)
+                                    and key in workflow[sid]["inputs"]
+                                    and not is_link(workflow[sid]["inputs"][key])
+                                    for sid in base_ids
+                                )
+                            if not has:
+                                errors.append(f"工作流不含可覆写的采样器参数: {key}")
+                        params_out.update(norm_params)
+            except ValueError as exc:
+                errors.append(str(exc))
+
+            if width is not None or height is not None:
+                try:
+                    w, h = self.validate_dimensions(width, height, workflow=workflow)
+                    size = {"width": w, "height": h}
+                    if img2img:
+                        try:
+                            from PIL import Image as _PILImage  # noqa: F401
+                        except Exception:
+                            errors.append("当前环境缺少 Pillow，无法按指定宽高执行图生图")
+                    elif not graph.get("base_latent_ids"):
+                        errors.append("当前工作流不支持自定义宽高（没有可覆写的基础潜空间节点）")
+                    elif not (workflow.get(graph["base_latent_ids"][0]) or {}).get("inputs", {}).get("width") is not None:
+                        pass
+                except ValueError as exc:
+                    errors.append(str(exc))
+
+        server_online = False
+        stats_error = ""
+        timeout = min(getattr(self, "remote_request_timeout", 30), 5)
+        try:
+            async with self._new_client_session(timeout_total=timeout) as session:
+                try:
+                    async with session.get(f"{self.url}/system_stats") as resp:
+                        if getattr(resp, "status", 0) == 200:
+                            server_online = True
+                            await self._drain_response(resp)
+                        else:
+                            stats_error = f"HTTP {getattr(resp, 'status', '?')}"
+                except Exception as exc:
+                    stats_error = f"{type(exc).__name__}: {exc}"
+                if not server_online:
+                    errors.append(f"无法连接 ComfyUI：{self._redact(stats_error or '服务未响应')}")
+                else:
+                    all_classes = None
+                    try:
+                        async with session.get(f"{self.url}/object_info") as resp:
+                            if getattr(resp, "status", 0) == 200:
+                                _, data = await self._read_response_body(resp)
+                                if isinstance(data, dict):
+                                    all_classes = set(str(k) for k in data.keys())
+                    except Exception as exc:
+                        warnings.append(f"无法获取 ComfyUI 节点清单，跳过缺失节点检查：{exc}")
+                    if all_classes is not None:
+                        missing_nodes = [c for c in (graph.get("classes") or []) if c not in all_classes]
+                        if missing_nodes:
+                            errors.append("工作流缺少节点类：" + "、".join(missing_nodes[:10]))
+
+                    if workflow is not None:
+                        for m in graph.get("models") or []:
+                            node_id = m.get("node_id")
+                            node = workflow.get(node_id)
+                            spec = self._model_loader_spec(node) if isinstance(node, dict) else None
+                            if not spec:
+                                continue
+                            input_key, _mtype = spec
+                            class_type = str(node.get("class_type") or "")
+                            try:
+                                async with session.get(f"{self.url}/object_info/{quote(class_type)}") as resp:
+                                    if getattr(resp, "status", 0) != 200:
+                                        warnings.append(f"无法核验模型是否存在：{m.get('name')}")
+                                        continue
+                                    _, info = await self._read_response_body(resp)
+                                choices = self._object_info_choices(info, class_type, input_key)
+                                if choices:
+                                    if m.get("name") not in choices:
+                                        missing_models.append(m.get("name"))
+                                        errors.append(
+                                            f"缺少模型文件：{m.get('type')} {m.get('name')}（节点 {node_id}）"
+                                        )
+                                else:
+                                    warnings.append(f"无法确认模型是否存在：{m.get('name')}")
+                            except Exception as exc:
+                                warnings.append(f"查询模型候选失败：{m.get('name')}（{type(exc).__name__}）")
+        except Exception as exc:
+            server_online = False
+            errors.append(f"无法连接 ComfyUI：{self._redact(f'{type(exc).__name__}: {exc}')}")
+
+        blocking = (not server_online) or bool(errors)
+        return {
+            "ok": not blocking,
+            "blocking": blocking,
+            "errors": errors,
+            "warnings": warnings,
+            "missing_nodes": missing_nodes,
+            "missing_models": missing_models,
+            "node_errors": node_errors,
+            "workflow": label,
+            "graph": graph,
+            "size": size,
+            "params": params_out,
+            "capabilities": caps,
+            "server_online": server_online,
+        }
+
+
+def analyze_workflow(workflow, input_node_id=None, negative_node_id=None, output_node_id=None):
+    """Module-level convenience for an API-format workflow dict (never raises)."""
+    return analyze_workflow_graph(
+        workflow,
+        input_node_id=input_node_id,
+        negative_node_id=negative_node_id,
+        output_node_id=output_node_id,
+    )
+
