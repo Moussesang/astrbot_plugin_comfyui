@@ -167,6 +167,7 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -app
 #i2iModelMeta { margin-top: 2px; }
 @media (max-width: 520px) {
   #i2iWorkflow, #i2iModel { min-width: 0; max-width: none; width: 100%; }
+  .strict-mode-toggle { width: 100%; justify-content: space-between; }
 }
 
 /* ================= v4.0.1 新增界面 ================= */
@@ -182,6 +183,19 @@ textarea:focus-visible, a:focus-visible {
   outline-offset: 2px;
 }
 .btn:disabled, .tag-chip:disabled, input:disabled, select:disabled, textarea:disabled { opacity: .55; cursor: not-allowed; }
+
+/* 严格原生图生图模式开关 */
+.strict-mode-card { border-color: var(--primary); }
+.strict-mode-row { display: flex; align-items: center; justify-content: space-between; gap: 12px 18px; flex-wrap: wrap; }
+.strict-mode-copy { flex: 1 1 320px; min-width: 0; }
+.strict-mode-heading { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.strict-mode-heading h2 { margin: 0; font-size: 15px; }
+.strict-mode-copy .hint { margin: 4px 0 0; line-height: 1.5; overflow-wrap: anywhere; }
+.strict-mode-meta { color: var(--muted); }
+.strict-mode-toggle { display: inline-flex; align-items: center; gap: 8px; flex: 0 0 auto; padding: 7px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--text); font-size: 12px; cursor: pointer; user-select: none; }
+.strict-mode-toggle input[type="checkbox"] { width: 36px; height: 20px; margin: 0; accent-color: var(--primary); cursor: pointer; }
+.strict-mode-toggle.is-disabled { opacity: .6; cursor: not-allowed; }
+.strict-mode-toggle.is-disabled input[type="checkbox"] { cursor: not-allowed; }
 
 /* 预检结果 */
 .preflight-box { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; background: var(--card); margin-bottom: 14px; font-size: 13px; display: flex; flex-direction: column; gap: 6px; }
@@ -219,12 +233,12 @@ textarea:focus-visible, a:focus-visible {
 .hist-combo-toggle { position: absolute; top: 1px; right: 1px; bottom: 1px; width: 28px; padding: 0; border: 0; border-radius: 0 8px 8px 0; background: transparent; color: var(--muted); font: inherit; font-size: 11px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
 .hist-combo-toggle:hover { color: var(--text); }
 .hist-combo-toggle:focus-visible { outline: 2px solid var(--primary); outline-offset: -2px; }
-.hist-combo-menu { position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; right: 0; min-width: 180px; max-height: 240px; overflow-y: auto; padding: 4px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); box-shadow: 0 10px 28px rgba(0, 0, 0, .2); display: flex; flex-direction: column; gap: 2px; }
+.hist-combo-menu { position: absolute; z-index: 30; top: calc(100% + 4px); left: 0; right: auto; width: max-content; min-width: 100%; max-width: min(480px, calc(100vw - 24px)); max-height: min(320px, 50vh); overflow-y: auto; overflow-x: hidden; padding: 6px; border: 1px solid var(--border); border-radius: 8px; background: var(--card); color: var(--text); box-shadow: 0 10px 28px rgba(0, 0, 0, .2); display: flex; flex-direction: column; gap: 3px; }
 .hist-combo-menu[hidden] { display: none; }
-.hist-combo-option { width: 100%; padding: 6px 8px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; font-size: 13px; text-align: left; cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.hist-combo-option { width: 100%; flex: 0 0 auto; padding: 8px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--text); font: inherit; font-size: 13px; line-height: 1.45; text-align: left; cursor: pointer; white-space: normal; overflow: visible; text-overflow: clip; overflow-wrap: anywhere; }
 .hist-combo-option:hover, .hist-combo-option.is-active { background: var(--primary-weak); color: var(--primary); }
 .hist-combo-option[aria-selected="true"] { font-weight: 600; }
-.hist-combo-empty { padding: 6px 8px; color: var(--muted); font-size: 12px; }
+.hist-combo-empty { padding: 8px 10px; color: var(--muted); font-size: 12px; line-height: 1.5; }
 .hist-fav-filter { align-self: center; flex: 0 0 auto; }
 .hist-batch-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; }
 .hist-batch-actions { display: flex; gap: 8px; flex-wrap: wrap; }

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ComfyUI 画图</title>
-  <link rel="stylesheet" href="./style.css?v=4.0.1" />
+  <link rel="stylesheet" href="./style.css?v=4.0.2" />
   <style>
     .size-editor { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; }
     .size-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #6b7280); }
@@ -224,6 +224,24 @@
 
         <!-- ================= 图生图 ================= -->
         <div class="panel" id="panel-img2img" hidden>
+          <!-- 严格原生图生图模式（仅图生图页签） -->
+          <section id="strictModeCard" class="card strict-mode-card" aria-labelledby="strictModeTitle">
+            <div class="strict-mode-row">
+              <div class="strict-mode-copy">
+                <div class="strict-mode-heading">
+                  <h2 id="strictModeTitle">严格原生图生图模式</h2>
+                  <span id="strictModeBadge" class="badge badge-unknown">读取中</span>
+                </div>
+                <p id="strictModeHint" class="hint">开启后，原生图生图工作流只替换本次上传的图像，保留工作流自带的提示词、重绘力度、采样参数与连线；用户附加的提示词、重绘力度等不会写入。含图像输入节点的工作流同时禁止用于文生图。</p>
+                <p id="strictModeMeta" class="hint strict-mode-meta">正在读取当前配置…</p>
+              </div>
+              <label id="strictModeToggleWrap" class="strict-mode-toggle is-disabled" title="正在读取配置…">
+                <input id="strictModeToggle" type="checkbox" role="switch" aria-labelledby="strictModeTitle" aria-describedby="strictModeHint" disabled />
+                <span id="strictModeToggleText">读取中…</span>
+              </label>
+            </div>
+          </section>
+
           <section class="card">
             <div class="card-head">
               <h2>源图片</h2>
@@ -518,6 +536,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./app.js?v=4.0.1"></script>
+  <script src="./app.js?v=4.0.2"></script>
 </body>
 </html>

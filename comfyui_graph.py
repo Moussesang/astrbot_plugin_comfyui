@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ComfyUI API-format workflow dependency analysis (v4.0.1).
+"""ComfyUI API-format workflow dependency analysis (v4.0.2).
 
 Pure standard library. The analyzer follows the real link graph
 (links are `[node_id, output_index]`) instead of guessing roles from
@@ -95,6 +95,7 @@ def _empty_result():
         "upscale_ids": [],
         "base_latent_class": None,
         "image_input_ids": [],
+        "native_image_input_ids": [],
         "encode_image_ids": [],
         "text_encode_ids": [],
         "text_encode_positive_ids": [],
@@ -339,6 +340,51 @@ class WorkflowGraphAnalyzer:
             n["id"] for n in nodes
             if n["class_type"] in IMAGE_INPUT_CLASSES or n["class_type"].startswith("LoadImage")
         ]
+        # Native image inputs: LoadImage-family nodes reachable through any linked
+        # input branch upstream of a base sampler (latent/image, conditioning/
+        # reference and model-adapter branches alike). Text encoders and other
+        # samplers terminate traversal; orphan LoadImage nodes are ignored.
+        image_input_set = set(result["image_input_ids"])
+        native_image_ids = []
+        native_queue = []
+        for sid in base_ids:
+            s_inputs = self._inputs(sid)
+            # Follow every linked input of the base sampler, not only latent/image
+            # keys: reference and conditioning branches (e.g. ReferenceLatent,
+            # IPAdapter, ControlNet) can consume native image inputs too.
+            for value in s_inputs.values():
+                src = link_source(value)
+                if src is not None:
+                    native_queue.append(src)
+        native_seen = set()
+        while native_queue:
+            nid = native_queue.pop(0)
+            if nid in native_seen or nid not in self._nodes:
+                continue
+            native_seen.add(nid)
+            ct = self._class(nid)
+            if ct in IMAGE_INPUT_CLASSES or ct.startswith("LoadImage"):
+                if nid in image_input_set and nid not in native_image_ids:
+                    native_image_ids.append(nid)
+                continue
+            inputs = self._inputs(nid)
+            if _is_sampler_class(ct, inputs):
+                continue
+            if _is_text_encode(ct):
+                continue
+            # Follow every data link upstream of the base sampler, including
+            # conditioning/reference/model-adapter branches (e.g. Flux Kontext
+            # reference latents or IPAdapter/ControlNet image inputs).  Prompt
+            # text encoders and other samplers are terminal so prompt-only or
+            # secondary-stage graphs are not misclassified.
+            for key, value in inputs.items():
+                nxt = link_source(value)
+                if nxt is not None and nxt not in native_seen:
+                    native_queue.append(nxt)
+        # fall back to workflow order for stable ids
+        order = {n["id"]: idx for idx, n in enumerate(nodes)}
+        native_image_ids.sort(key=lambda x: order.get(x, 0))
+        result["native_image_input_ids"] = native_image_ids
         result["encode_image_ids"] = [
             n["id"] for n in nodes
             if _is_encode_image_class(n["class_type"], self._inputs(n["id"]))
@@ -494,7 +540,7 @@ class WorkflowGraphAnalyzer:
             "lora": bool(lora_loader_ids),
             "width_height": bool(base_latent_ids),
             "denoise": bool(base_ids),
-            "native_img2img": len(result["image_input_ids"]) == 1,
+            "native_img2img": bool(native_image_ids),
             "img2img": bool(sampler_ids),
             "multi_stage": bool(secondary_ids),
         }

@@ -48,6 +48,9 @@
     genDefaultsSeq: 0,
     i2iDefaultsSeq: 0,
     isAdmin: false,
+    nativeStrictMode: true,
+    nativeStrictReady: false,
+    nativeStrictSaving: false,
     queueReqSeq: 0,
     queueRefreshing: false,
     queuePollTimer: null,
@@ -166,6 +169,90 @@
     if (allWrap) allWrap.hidden = !state.isAdmin;
     if (!state.isAdmin && $("queueAll")) $("queueAll").checked = false;
     renderMonitor(st);
+    syncStrictModeFromStatus(st, hasStatus);
+  }
+
+  /* ---------- 严格原生图生图模式开关 ---------- */
+  function renderStrictModeControls() {
+    var cb = $("strictModeToggle");
+    if (!cb) return;
+    var enabled = state.nativeStrictMode !== false;
+    cb.checked = enabled;
+    cb.setAttribute("aria-checked", enabled ? "true" : "false");
+    var editable = state.isAdmin && state.nativeStrictReady && !state.nativeStrictSaving;
+    cb.disabled = !editable;
+    var wrap = $("strictModeToggleWrap");
+    if (wrap) {
+      wrap.classList.toggle("is-disabled", !editable);
+      if (!state.isAdmin) wrap.title = "当前账号仅可查看严格模式状态";
+      else if (!state.nativeStrictReady) wrap.title = "正在读取当前配置…";
+      else if (state.nativeStrictSaving) wrap.title = "正在保存严格模式开关…";
+      else wrap.title = "切换严格原生图生图模式";
+    }
+    var txt = $("strictModeToggleText");
+    if (txt) txt.textContent = state.nativeStrictSaving ? "保存中…" : (enabled ? "已开启" : "已关闭");
+    var badge = $("strictModeBadge");
+    if (badge) {
+      badge.textContent = enabled ? "已开启" : "已关闭";
+      badge.className = "badge " + (enabled ? "badge-ok" : "badge-unknown");
+    }
+  }
+
+  function syncStrictModeFromStatus(st, hasStatus) {
+    if (state.nativeStrictSaving) return;
+    var meta = $("strictModeMeta");
+    if (!hasStatus) {
+      state.nativeStrictReady = false;
+      renderStrictModeControls();
+      if (meta) meta.textContent = "状态读取失败，严格模式开关暂不可用。";
+      return;
+    }
+    if (typeof st.native_img2img_strict === "boolean") {
+      state.nativeStrictMode = st.native_img2img_strict === true;
+      state.nativeStrictReady = true;
+      renderStrictModeControls();
+      if (meta) {
+        meta.textContent = state.isAdmin
+          ? "当前值已保存到插件配置 workflow_settings.native_img2img_strict，切换后立即生效。"
+          : "当前账号仅可查看；管理员可以修改严格模式开关。";
+      }
+      return;
+    }
+    state.nativeStrictReady = false;
+    renderStrictModeControls();
+    if (meta) meta.textContent = "后端未返回严格模式状态，请重载插件后重试。";
+  }
+
+  function toggleStrictMode() {
+    var cb = $("strictModeToggle");
+    if (!cb || state.nativeStrictSaving) return;
+    if (!state.isAdmin || !state.nativeStrictReady) {
+      cb.checked = state.nativeStrictMode !== false;
+      return;
+    }
+    var previous = state.nativeStrictMode !== false;
+    var desired = !!cb.checked;
+    if (desired === previous) return;
+    var meta = $("strictModeMeta");
+    state.nativeStrictSaving = true;
+    state.nativeStrictMode = desired;
+    renderStrictModeControls();
+    if (meta) meta.textContent = "正在保存到插件配置…";
+    apiPost("page/set-strict-mode", { enabled: desired }).then(function (data) {
+      state.nativeStrictSaving = false;
+      state.nativeStrictReady = true;
+      state.nativeStrictMode = (data && typeof data.native_img2img_strict === "boolean") ? data.native_img2img_strict : desired;
+      renderStrictModeControls();
+      if (meta) meta.textContent = "已保存到插件配置 workflow_settings.native_img2img_strict，立即生效。";
+      toast(state.nativeStrictMode ? "严格原生图生图模式已开启" : "严格原生图生图模式已关闭（恢复旧版行为）");
+    }).catch(function (err) {
+      state.nativeStrictSaving = false;
+      state.nativeStrictMode = previous;
+      renderStrictModeControls();
+      var msg = err && err.message ? err.message : String(err);
+      if (meta) meta.textContent = "保存失败：" + msg;
+      toast("严格模式开关保存失败：" + msg);
+    });
   }
 
   /* ---------- 工作流 ---------- */
@@ -2038,6 +2125,7 @@
         opt.setAttribute("role", "option");
         opt.setAttribute("data-value", val);
         opt.setAttribute("aria-selected", val === current ? "true" : "false");
+        opt.title = String(val);
         opt.textContent = val;
         menu.appendChild(opt);
       });
@@ -2049,6 +2137,41 @@
       }
     }
     updateHistoryComboAria(combo);
+    if (combo.open && menu && !menu.hidden) positionHistoryComboMenu(combo);
+  }
+
+  function positionHistoryComboMenu(combo) {
+    var menu = combo && combo.menu;
+    if (!menu || menu.hidden) return;
+    var docEl = document.documentElement || {};
+    var viewportW = window.innerWidth || docEl.clientWidth || 0;
+    var viewportH = window.innerHeight || docEl.clientHeight || 0;
+    if (!viewportW) return;
+    var margin = 12;
+    menu.style.left = "";
+    menu.style.right = "auto";
+    menu.style.top = "";
+    menu.style.bottom = "";
+    menu.style.maxHeight = "";
+    var rect = menu.getBoundingClientRect();
+    if (!rect || !rect.width) return;
+    var anchorEl = menu.parentNode;
+    var anchor = anchorEl && anchorEl.getBoundingClientRect ? anchorEl.getBoundingClientRect() : rect;
+    var offset = 0;
+    if (rect.right > viewportW - margin) offset -= rect.right - (viewportW - margin);
+    if (anchor.left + offset < margin) offset += margin - (anchor.left + offset);
+    if (offset) menu.style.left = Math.round(offset) + "px";
+    if (viewportH) {
+      var belowSpace = viewportH - margin - anchor.bottom - 4;
+      var aboveSpace = anchor.top - 4 - margin;
+      if (rect.height > belowSpace && aboveSpace > belowSpace) {
+        menu.style.top = "auto";
+        menu.style.bottom = "calc(100% + 4px)";
+        if (rect.height > aboveSpace) menu.style.maxHeight = Math.min(320, Math.max(96, Math.floor(aboveSpace))) + "px";
+      } else if (rect.height > belowSpace) {
+        menu.style.maxHeight = Math.min(320, Math.max(96, Math.floor(belowSpace))) + "px";
+      }
+    }
   }
 
   function closeHistoryCombo(combo) {
@@ -4044,6 +4167,14 @@
   /* ---------- 启动 ---------- */
   function bindEvents() {
     $("refreshBtn").addEventListener("click", loadAll);
+    var strictToggle = $("strictModeToggle");
+    if (strictToggle) strictToggle.addEventListener("change", toggleStrictMode);
+    window.addEventListener("resize", function () {
+      Object.keys(historyCombos).forEach(function (id) {
+        var combo = historyCombos[id];
+        if (combo && combo.open) positionHistoryComboMenu(combo);
+      });
+    });
     $("moreBtn").addEventListener("click", loadMoreHistory);
     $("closeDrawer").addEventListener("click", closeDrawer);
     $("drawerMask").addEventListener("click", function (e) {

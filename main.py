@@ -75,7 +75,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "4.0.1",
+    "4.0.2",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -1946,6 +1946,7 @@ class ComfyUIPlugin(Star):
             return
         routes = (
             ("page/status", self.page_status, ["GET"], "ComfyUI 页面状态"),
+            ("page/set-strict-mode", self.page_set_strict_mode, ["POST"], "ComfyUI 设置严格原生图生图模式"),
             ("page/history", self.page_history, ["GET"], "ComfyUI 出图历史"),
             ("page/thumb", self.page_thumb, ["GET"], "ComfyUI 图片缩略图"),
             ("page/image", self.page_image, ["GET"], "ComfyUI 原图"),
@@ -2645,6 +2646,7 @@ class ComfyUIPlugin(Star):
         if not allowed:
             return self._page_error(message)
         api = getattr(self, "api", None)
+        strict_enabled = self._page_strict_mode_enabled()
         wf_w, wf_h = self._current_workflow_size() if api else (None, None)
         data = {
             "server": getattr(api, "url", "") or "",
@@ -2662,6 +2664,7 @@ class ComfyUIPlugin(Star):
             "recent_errors": [],
             "remote_error": "",
             "is_admin": bool(auth.is_admin),
+            "native_img2img_strict": strict_enabled,
         }
         if api:
             try:
@@ -2682,6 +2685,81 @@ class ComfyUIPlugin(Star):
                 data["comfy_alive"] = False
                 data["remote_error"] = str(exc)[:200]
         return self._page_ok(data)
+
+    def _page_strict_mode_enabled(self) -> bool:
+        api = getattr(self, "api", None)
+        check = getattr(api, "is_native_img2img_strict", None) if api else None
+        if callable(check):
+            try:
+                return bool(check())
+            except Exception:
+                pass
+        if api and hasattr(api, "native_img2img_strict"):
+            return bool(getattr(api, "native_img2img_strict"))
+        cfg = getattr(self, "config", None)
+        if isinstance(cfg, dict):
+            wf_conf = cfg.get("workflow_settings", {}) or {}
+            if isinstance(wf_conf, dict):
+                value = wf_conf.get("native_img2img_strict", True)
+                if value is None:
+                    return True
+                if isinstance(value, str):
+                    return value.strip().lower() not in ("", "0", "false", "no", "off")
+                return bool(value)
+        return True
+
+    async def page_set_strict_mode(self):
+        auth, allowed, message = await self._page_require(admin_only=True, action="set_strict_mode")
+        if not allowed:
+            return self._page_error(message)
+        body = await self._page_body()
+        enabled = body.get("enabled")
+        if not isinstance(enabled, bool):
+            return self._page_error("enabled 参数必须是布尔值 true 或 false")
+        cfg = getattr(self, "config", None)
+        if not isinstance(cfg, dict):
+            return self._page_error("插件配置不可用")
+        save_async = getattr(cfg, "save_config_async", None)
+        save_sync = getattr(cfg, "save_config", None)
+        if not callable(save_async) and not callable(save_sync):
+            return self._page_error("当前配置对象不支持持久化保存")
+        wf_conf = cfg.get("workflow_settings")
+        if not isinstance(wf_conf, dict):
+            wf_conf = {}
+            cfg["workflow_settings"] = wf_conf
+        had_key = "native_img2img_strict" in wf_conf
+        old_value = wf_conf.get("native_img2img_strict")
+        old_runtime = self._page_strict_mode_enabled()
+        wf_conf["native_img2img_strict"] = enabled
+        api = getattr(self, "api", None)
+        setter = getattr(api, "set_native_img2img_strict", None) if api else None
+        if callable(setter):
+            setter(enabled)
+        elif api:
+            api.native_img2img_strict = enabled
+        try:
+            if callable(save_async):
+                saved = await save_async()
+                if saved is False:
+                    raise RuntimeError("配置已被更新的保存操作覆盖")
+            else:
+                await asyncio.to_thread(save_sync)
+        except Exception as exc:
+            if had_key:
+                wf_conf["native_img2img_strict"] = old_value
+            else:
+                wf_conf.pop("native_img2img_strict", None)
+            if api:
+                api.native_img2img_strict = old_runtime
+            await self._page_audit(auth, "set_strict_mode", False, f"{enabled}: {exc}")
+            logger.error(f"[ComfyUI] 保存严格原生图生图模式失败: {exc}")
+            return self._page_error(f"保存严格模式开关失败: {exc}")
+        logger.info(f"[ComfyUI] 严格原生图生图模式 -> {'开启' if enabled else '关闭'}（{auth.identity}）")
+        await self._page_audit(auth, "set_strict_mode", True, f"enabled={enabled}")
+        return self._page_ok({
+            "native_img2img_strict": enabled,
+            "message": "严格原生图生图模式已开启" if enabled else "严格原生图生图模式已关闭（恢复旧版注入行为）",
+        })
 
     def _count_output_images(self) -> int:
         try:
@@ -3578,6 +3656,22 @@ class ComfyUIPlugin(Star):
         if not api:
             return self._page_error("ComfyUI API 未初始化")
         body = await self._page_body()
+        try:
+            native_info = await asyncio.to_thread(api.native_img2img_targets, None)
+        except Exception as exc:
+            native_info = {}
+            logger.warning(f"[ComfyUI] 检查严格原生图生图工作流失败: {exc}")
+        strict_image_nodes = []
+        if isinstance(native_info, dict) and native_info.get("strict"):
+            strict_image_nodes = [str(x) for x in (native_info.get("image_input_ids") or [])]
+        if strict_image_nodes:
+            ids_text = "、".join(strict_image_nodes)
+            wf_name = str(getattr(api, "wf_filename", "") or "")
+            native_msg = (
+                f"当前工作流「{wf_name}」包含原生图像输入节点（{ids_text}），严格原生图生图模式下禁止用于文生图。"
+                "请先切换到不含图像输入节点的文生图工作流，或在插件配置 workflow_settings 中关闭 native_img2img_strict（严格原生图生图）开关后重试。"
+            )
+            return self._page_error(native_msg, {"errors": [native_msg], "warnings": [], "native_image_nodes": strict_image_nodes})
         prompt = body.get("prompt")
         if not isinstance(prompt, str) or not prompt.strip():
             return self._page_error("提示词不能为空")
@@ -3785,63 +3879,105 @@ class ComfyUIPlugin(Star):
             prompt = ""
         if not isinstance(prompt, str):
             return self._page_error("提示词格式无效")
-        if len(prompt) > 4000:
-            return self._page_error("提示词过长（最多 4000 字符）")
-        prompt = self._strip_prompt_residue(prompt)
-        prompt = re.sub(r"<think[^>]*>.*?</think>", "", prompt, flags=re.S | re.I).strip()
-        if prompt:
-            hits = await asyncio.to_thread(
-                self._find_sensitive_words, prompt, None, self.default_private_policy
-            )
-            if hits and not auth.can_bypass_sensitive:
-                return self._page_error("提示词包含敏感词，已拒绝生成")
-        default_denoise = getattr(api, "tag_reverse_default_denoise", 0.55)
-        raw_denoise = body.get("denoise", default_denoise)
-        if isinstance(raw_denoise, bool):
-            return self._page_error("重绘强度必须是数字")
-        try:
-            denoise = float(raw_denoise)
-        except (TypeError, ValueError):
-            return self._page_error("重绘强度必须是数字")
-        if not math.isfinite(denoise):
-            return self._page_error("重绘强度必须是有限数值")
-        if denoise > 1:
-            denoise = denoise / 100.0
-        if not (0.0 <= denoise <= 1.0):
-            return self._page_error("重绘强度必须在 0 到 1 之间")
-        width, height, size_err = await self._page_explicit_size(body, api)
-        if size_err:
-            return self._page_error(size_err)
         workflow, wf_err = self._page_img2img_workflow(body.get("workflow"), api)
         if wf_err:
             return self._page_error(wf_err)
         wf_for_api = workflow or None
-        selections, lora_err = await self._page_validate_loras_async(body, api, wf_for_api)
-        if lora_err:
-            return self._page_error(lora_err)
-        gen_params, params_err = await self._page_normalize_params(body, api)
-        if params_err:
-            return self._page_error(params_err)
-        model_override, model_err = None, ""
-        raw_model = body.get("model")
-        if raw_model not in (None, "", {}):
-            if not isinstance(raw_model, dict):
-                return self._page_error("模型选择格式无效")
-            try:
-                model_override, model_err = await self._page_call_api(
-                    api, "resolve_model_override", wf_for_api,
-                    raw_model.get("node_id"), raw_model.get("name"),
+        # 严格原生图生图判定必须先于所有用户输入校验：工作流自带参数/提示词生效时，
+        # 本次请求的提示词、重绘力度、LoRA、生成参数、宽高和模型选择都应被忽略而不是阻塞。
+        strict_native = False
+        strict_ids = []
+        try:
+            native_info = await asyncio.to_thread(api.native_img2img_targets, wf_for_api)
+            if isinstance(native_info, dict):
+                strict_native = bool(native_info.get("strict")) and bool(native_info.get("native"))
+                strict_ids = [str(x) for x in (native_info.get("targets") or [])]
+        except Exception as exc:
+            logger.warning(f"[ComfyUI] 检查严格原生图生图工作流失败: {exc}")
+        ignored_fields = []
+        if strict_native:
+            raw_prompt = str(prompt or "").strip()
+            if raw_prompt:
+                ignored_fields.append("prompt")
+            raw_denoise = body.get("denoise")
+            if raw_denoise not in (None, ""):
+                ignored_fields.append("denoise")
+            for key in ("loras", "params", "model"):
+                if body.get(key) not in (None, "", [], {}):
+                    ignored_fields.append(key)
+            if body.get("width") not in (None, "") or body.get("height") not in (None, ""):
+                ignored_fields.append("width/height")
+            prompt = ""
+            default_denoise = getattr(api, "tag_reverse_default_denoise", 0.55)
+            denoise = default_denoise
+            width, height = None, None
+            selections = []
+            gen_params = {}
+            model_override = None
+        else:
+            if len(prompt) > 4000:
+                return self._page_error("提示词过长（最多 4000 字符）")
+            prompt = self._strip_prompt_residue(prompt)
+            prompt = re.sub(r"<think[^>]*>.*?</think>", "", prompt, flags=re.S | re.I).strip()
+            if prompt:
+                hits = await asyncio.to_thread(
+                    self._find_sensitive_words, prompt, None, self.default_private_policy
                 )
-            except Exception as exc:
-                model_override, model_err = None, f"解析模型选择失败: {str(exc)[:160]}"
-        if model_err:
-            return self._page_error(str(model_err))
+                if hits and not auth.can_bypass_sensitive:
+                    return self._page_error("提示词包含敏感词，已拒绝生成")
+            default_denoise = getattr(api, "tag_reverse_default_denoise", 0.55)
+            raw_denoise = body.get("denoise", default_denoise)
+            if isinstance(raw_denoise, bool):
+                return self._page_error("重绘强度必须是数字")
+            try:
+                denoise = float(raw_denoise)
+            except (TypeError, ValueError):
+                return self._page_error("重绘强度必须是数字")
+            if not math.isfinite(denoise):
+                return self._page_error("重绘强度必须是有限数值")
+            if denoise > 1:
+                denoise = denoise / 100.0
+            if not (0.0 <= denoise <= 1.0):
+                return self._page_error("重绘强度必须在 0 到 1 之间")
+            width, height, size_err = await self._page_explicit_size(body, api)
+            if size_err:
+                return self._page_error(size_err)
+            selections, lora_err = await self._page_validate_loras_async(body, api, wf_for_api)
+            if lora_err:
+                return self._page_error(lora_err)
+            gen_params, params_err = await self._page_normalize_params(body, api)
+            if params_err:
+                return self._page_error(params_err)
+            model_override, model_err = None, ""
+            raw_model = body.get("model")
+            if raw_model not in (None, "", {}):
+                if not isinstance(raw_model, dict):
+                    return self._page_error("模型选择格式无效")
+                try:
+                    model_override, model_err = await self._page_call_api(
+                        api, "resolve_model_override", wf_for_api,
+                        raw_model.get("node_id"), raw_model.get("name"),
+                    )
+                except Exception as exc:
+                    model_override, model_err = None, f"解析模型选择失败: {str(exc)[:160]}"
+            if model_err:
+                return self._page_error(str(model_err))
         try:
             pf = await self._page_api_preflight(
                 api, wf_for_api, prompt,
                 [x for x in (selections or []) if not x.get("control")],
                 gen_params, width, height, True,
             )
+            if strict_native and isinstance(pf, dict):
+                warnings = pf.get("warnings")
+                if not isinstance(warnings, list):
+                    warnings = []
+                    pf["warnings"] = warnings
+                detail = ("；本次请求中已忽略的字段：" + "、".join(ignored_fields)) if ignored_fields else ""
+                warnings.append(
+                    "严格原生图生图：只把本次上传图像写入节点 " + "、".join(strict_ids) +
+                    "，工作流自带提示词/重绘力度/seed 等参数全部保留" + detail
+                )
             if isinstance(pf, dict) and model_override:
                 errors = pf.get("errors")
                 if isinstance(errors, list) and errors:
@@ -3860,6 +3996,7 @@ class ComfyUIPlugin(Star):
                 auth.identity, "img2img", prompt=prompt, workflow=workflow or str(getattr(api, "wf_filename", "") or ""),
                 width=width, height=height, params=gen_params, loras=labels, models=[],
                 denoise=denoise, workflow_file=workflow,
+                strict_native=strict_native, native_image_nodes=strict_ids, ignored_fields=ignored_fields,
             )
         except QueueLimitError as exc:
             self._page_discard_temp(source_path)
@@ -4530,6 +4667,31 @@ class ComfyUIPlugin(Star):
         items = await asyncio.to_thread(self._page_audit_tail, limit)
         return self._page_ok({"items": items, "enabled": bool(self.webui_audit_enabled)})
 
+    async def _strict_txt2img_block_message(self) -> str:
+        """严格原生图生图开启且当前工作流含原生图像输入时，返回可操作的文生图拦截提示。"""
+        api = getattr(self, "api", None)
+        if not api:
+            return ""
+        target_fn = getattr(api, "native_img2img_targets", None)
+        if not callable(target_fn):
+            return ""
+        try:
+            info = await asyncio.to_thread(target_fn, None)
+        except Exception as exc:
+            logger.warning(f"[ComfyUI] 检查严格原生图生图工作流失败: {exc}")
+            return ""
+        if not isinstance(info, dict) or not info.get("strict"):
+            return ""
+        image_nodes = [str(x) for x in (info.get("image_input_ids") or [])]
+        if not image_nodes:
+            return ""
+        ids_text = "、".join(image_nodes)
+        wf_name = str(getattr(api, "wf_filename", "") or "")
+        return (
+            f"当前工作流「{wf_name}」包含原生图像输入节点（{ids_text}），严格原生图生图模式下禁止用于文生图。"
+            "请先切换到不含图像输入节点的文生图工作流，或在插件配置 workflow_settings 中关闭 native_img2img_strict（严格原生图生图）开关后重试。"
+        )
+
     # ====== 核心绘图逻辑 ======
     async def _handle_paint_logic(self, event: AstrMessageEvent, direct_send: bool):
         """处理画图的核心逻辑"""
@@ -4544,7 +4706,18 @@ class ComfyUIPlugin(Star):
             )
             yield event.plain_result(reason)
             return
-        
+
+        strict_msg = await self._strict_txt2img_block_message()
+        if strict_msg:
+            self._remember_draw_failure(
+                event,
+                strict_msg,
+                prompt=self._extract_command_prompt(event),
+                source="用户指令",
+            )
+            yield event.plain_result(strict_msg)
+            return
+
         try:
             full_message = event.message_str.strip()
             parts = full_message.split(' ', 1)
@@ -5101,30 +5274,47 @@ class ComfyUIPlugin(Star):
             )
             return
 
+        strict_native = False
+        strict_ids = []
+        try:
+            target_fn = getattr(self.api, "native_img2img_targets", None)
+            if callable(target_fn):
+                native_info = await asyncio.to_thread(target_fn)
+                if isinstance(native_info, dict):
+                    strict_native = bool(native_info.get("strict")) and bool(native_info.get("native"))
+                    strict_ids = [str(x) for x in (native_info.get("targets") or [])]
+        except Exception as exc:
+            logger.warning(f"[ComfyUI] 检查严格原生图生图工作流失败: {exc}")
+
         raw = (event.message_str or "").strip()
         tokens = raw.split()
         denoise = 0.55
-        if tokens and re.fullmatch(r"0*\.[0-9]+|1\.0*|[01]", tokens[0]):
-            try:
-                val = float(tokens[0])
-                if 0.0 <= val <= 1.0:
-                    denoise = val
-                    tokens = tokens[1:]
-            except ValueError:
-                pass
-        prompt = " ".join(tokens).strip()
-
         lora_selections = None
-        if prompt:
-            prompt, lora_selections = self._extract_lora_control_tags(prompt)
-            passed, sensitive = self._check_sensitive(prompt, event)
-            if not passed:
-                tip = "、".join(sensitive[:5])
-                logger.warning(f"[ComfyUI] 用户 {event.get_sender_id()} 触发敏感词: {tip}")
-                yield event.plain_result(f"🚫 检测到敏感词：{tip}，无法生成")
-                return
-            prompt = await self._englishize_prompt(event, prompt)
-            prompt = self._sanitize_positive_prompt(prompt)
+        prompt = ""
+        # 严格原生图生图：工作流自带提示词/重绘力度/seed 等参数，本次命令附加的描述、
+        # 重绘力度和 LoRA 都不参与提交与校验，上传图也保持原图不做缩放。
+        if not strict_native:
+            if tokens and re.fullmatch(r"0*\.[0-9]+|1\.0*|[01]", tokens[0]):
+                try:
+                    val = float(tokens[0])
+                    if 0.0 <= val <= 1.0:
+                        denoise = val
+                        tokens = tokens[1:]
+                except ValueError:
+                    pass
+            prompt = " ".join(tokens).strip()
+            if prompt:
+                prompt, lora_selections = self._extract_lora_control_tags(prompt)
+                passed, sensitive = self._check_sensitive(prompt, event)
+                if not passed:
+                    tip = "、".join(sensitive[:5])
+                    logger.warning(f"[ComfyUI] 用户 {event.get_sender_id()} 触发敏感词: {tip}")
+                    yield event.plain_result(f"🚫 检测到敏感词：{tip}，无法生成")
+                    return
+                prompt = await self._englishize_prompt(event, prompt)
+                prompt = self._sanitize_positive_prompt(prompt)
+        else:
+            denoise = None
 
         ok, remain = self._check_cooldown(event)
         if not ok:
@@ -5140,7 +5330,7 @@ class ComfyUIPlugin(Star):
 
         prepared = str(local_path)
         try:
-            if HAS_PIL:
+            if HAS_PIL and not strict_native:
                 with PILImage.open(local_path) as im:
                     im = im.convert("RGB")
                     w, h = im.size
@@ -5154,7 +5344,10 @@ class ComfyUIPlugin(Star):
         except Exception as e:
             logger.warning(f"[ComfyUI] 图片预处理失败，按原图上传: {e}")
 
-        logger.info(f"[ComfyUI] 🖌️ 图生图开始 | 用户: {event.get_sender_id()} | denoise={denoise} | Prompt: {(prompt or '')[:50]}")
+        logger.info(
+            f"[ComfyUI] 🖌️ 图生图开始 | 用户: {event.get_sender_id()} | "
+            + ("严格原生图生图（仅替换节点 " + "、".join(strict_ids) + "，沿用工作流提示词/重绘力度）" if strict_native else f"denoise={denoise} | Prompt: {(prompt or '')[:50]}")
+        )
         qq_queue_task_id = self._qq_job_start(
             event,
             "qq_img2img",
@@ -6400,6 +6593,17 @@ class ComfyUIPlugin(Star):
                 )
                 return
 
+            strict_msg = await self._strict_txt2img_block_message()
+            if strict_msg:
+                self._remember_draw_failure(
+                    event,
+                    strict_msg,
+                    prompt=prompt,
+                    source="LLM 自动绘图",
+                )
+                await event.send(event.plain_result(strict_msg))
+                return
+
             prompt = await self._englishize_prompt(event, prompt)
             prompt = self._sanitize_positive_prompt(prompt)
             logger.info(f"[ComfyUI] 🎨 异步生成开始 | Prompt: {prompt[:50]}...")
@@ -6749,7 +6953,18 @@ class ComfyUIPlugin(Star):
             )
             yield message
             return
-        
+
+        strict_msg = await self._strict_txt2img_block_message()
+        if strict_msg:
+            self._remember_draw_failure(
+                event,
+                strict_msg,
+                prompt=prompt,
+                source=draw_source,
+            )
+            yield strict_msg
+            return
+
         try:
             img_width = self._coerce_dimension_value(img_width, "图像宽度")
             img_height = self._coerce_dimension_value(img_height, "图像高度")

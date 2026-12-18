@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ComfyUI HTTP client, workflow graph helpers and generation API (v4.0.1).
+"""ComfyUI HTTP client, workflow graph helpers and generation API (v4.0.2).
 
 This module keeps the legacy public surface (ComfyUI methods and their return
 shapes) while adding graph-based workflow analysis, strict dimension/parameter
@@ -261,6 +261,7 @@ class ComfyUI:
             config: plugin config dict
             data_dir: persistent plugin data directory
         """
+        self._config = config
         self.server_address = _normalize_server_address(config.get("server_address", "127.0.0.1:8188"))
         if self.server_address.startswith("http"):
             self.url = self.server_address
@@ -324,6 +325,10 @@ class ComfyUI:
             self.gen_timeout = max(30, int(wf_conf.get("timeout_seconds", 1800) or 1800))
         except (TypeError, ValueError):
             self.gen_timeout = 1800
+        # Strict native img2img (default ON).  Missing/None values default to True.
+        self.native_img2img_strict = self._coerce_native_img2img_strict(
+            wf_conf.get("native_img2img_strict", True)
+        )
 
         llm_conf = config.get("llm_settings", {}) or {}
         if not isinstance(llm_conf, dict):
@@ -2622,6 +2627,62 @@ class ComfyUI:
             logger.info(f"[ComfyUI] 工作流含 {len(ids)} 个 LoadImage 节点，退回通用 img2img 改造")
         return None
 
+    @staticmethod
+    def _coerce_native_img2img_strict(strict_val) -> bool:
+        if strict_val is None:
+            return True
+        if isinstance(strict_val, str):
+            return strict_val.strip().lower() not in ("", "0", "false", "no", "off")
+        return bool(strict_val)
+
+    def is_native_img2img_strict(self) -> bool:
+        """Read the live strict-mode switch from plugin config (default ON)."""
+        conf = getattr(self, "_config", None)
+        if isinstance(conf, dict):
+            wf_conf = conf.get("workflow_settings", {}) or {}
+            if isinstance(wf_conf, dict):
+                enabled = self._coerce_native_img2img_strict(
+                    wf_conf.get("native_img2img_strict", True)
+                )
+                self.native_img2img_strict = enabled
+                return enabled
+        return bool(getattr(self, "native_img2img_strict", True))
+
+    def set_native_img2img_strict(self, enabled: bool) -> bool:
+        """Set the live strict-mode switch; the caller persists plugin config."""
+        value = bool(enabled)
+        conf = getattr(self, "_config", None)
+        if isinstance(conf, dict):
+            wf_conf = conf.get("workflow_settings")
+            if not isinstance(wf_conf, dict):
+                wf_conf = {}
+                conf["workflow_settings"] = wf_conf
+            wf_conf["native_img2img_strict"] = value
+        self.native_img2img_strict = value
+        return value
+
+    def native_img2img_targets(self, workflow_file=None) -> dict:
+        """Strict/native img2img status for entry-layer routing (never raises).
+
+        strict=True: native means the workflow has image input nodes reachable
+        through any linked input branch upstream of a base sampler (including
+        conditioning/reference/model-adapter branches; text encoders and other
+        samplers terminate traversal).
+        strict=False: legacy rule (exactly one LoadImage-family node in the workflow).
+        """
+        strict = self.is_native_img2img_strict()
+        try:
+            workflow = self._load_workflow(workflow_file)
+            graph = self._analyze(workflow)
+        except Exception:
+            return {"strict": strict, "native": False, "targets": [], "image_input_ids": [], "error": "读取工作流失败"}
+        topo = [str(x) for x in (graph.get("native_image_input_ids") or [])]
+        all_ids = [str(x) for x in (graph.get("image_input_ids") or [])]
+        if strict:
+            return {"strict": True, "native": bool(topo), "targets": topo, "image_input_ids": all_ids}
+        targets = all_ids[:1] if len(all_ids) == 1 else []
+        return {"strict": False, "native": bool(targets), "targets": targets, "image_input_ids": all_ids}
+
     def _find_vae_node_id(self, workflow):
         """Locate the node that provides the VAE for image encoding."""
         decode_vae = None
@@ -3279,6 +3340,73 @@ class ComfyUI:
             workflow = self._load_workflow(workflow_file)
         except Exception as exc:
             return _result(None, str(exc))
+        graph = self._analyze(workflow)
+        strict_mode = self.is_native_img2img_strict()
+        strict_targets = [str(n) for n in (graph.get("native_image_input_ids") or [])]
+        if strict_mode and strict_targets:
+            # Strict native img2img: ONLY replace the uploaded image in the
+            # topologically reachable native image input nodes.  Every workflow
+            # prompt/denoise/seed/steps/cfg value and every link stays untouched.
+            metadata["mode"] = "native_strict"
+            metadata["strict"] = True
+            metadata["native_image_nodes"] = list(strict_targets)
+            ignored = {}
+            raw_prompt = "" if prompt is None else str(prompt)
+            if raw_prompt.strip():
+                ignored["prompt"] = raw_prompt[:200]
+            if denoise is not None:
+                ignored["denoise"] = denoise
+            if lora_selections:
+                ignored["loras"] = True
+            if generation_params:
+                ignored["generation_params"] = generation_params
+            if width is not None or height is not None:
+                ignored["size"] = {"width": width, "height": height}
+            if model_override:
+                ignored["model_override"] = True
+            metadata["ignored"] = ignored
+            for nid in strict_targets:
+                node = workflow.get(nid)
+                if not isinstance(node, dict) or not isinstance(node.get("inputs"), dict):
+                    return _result(None, self._record_error(
+                        f"严格原生图生图失败：图像输入节点 {nid} 缺少可写入的 inputs"))
+                if "image" not in node["inputs"] or is_link(node["inputs"].get("image")):
+                    return _result(None, self._record_error(
+                        f"严格原生图生图失败：图像输入节点 {nid} 的 image 不是可写的图像文件输入，无法填入本次上传图像"))
+            if not image_path:
+                return _result(None, self._record_error("严格原生图生图失败：缺少本次上传的图像"))
+            if cancel_event is not None and cancel_event.is_set():
+                return _result(None, self.CANCELED_MESSAGE)
+            up_name, err = await self.upload_image(image_path)
+            if not up_name:
+                return _result(None, err)
+            for nid in strict_targets:
+                workflow[nid]["inputs"]["image"] = up_name
+            metadata["upload_name"] = up_name
+            metadata["denoise"] = None
+            metadata["models"] = self._extract_generation_models(workflow)
+            size_now = self._base_size(workflow)
+            metadata["size"] = size_now if size_now.get("width") is not None else {"width": None, "height": None}
+            logger.info(
+                f"[ComfyUI] img2img: native_strict 只替换图像输入节点 {strict_targets} -> {up_name}；"
+                "工作流自带提示词/denoise/seed 等全部保留，忽略用户提示词/重绘力度/参数")
+            if cancel_event is not None and cancel_event.is_set():
+                return _result(None, self.CANCELED_MESSAGE)
+            try:
+                session_cm = self._new_client_session()
+            except Exception as exc:
+                return _result(None, self._record_error(f"连接 ComfyUI 失败: {exc}"))
+            effective_output_id = getattr(self, "output_id", None) or None
+            async with session_cm as session:
+                outcome = await self._submit_and_poll(
+                    session, workflow, timeout=getattr(self, "gen_timeout", 1800),
+                    cancel_event=cancel_event, output_id=effective_output_id, fetch_image=True,
+                )
+            if outcome.get("prompt_id"):
+                metadata["prompt_id"] = outcome["prompt_id"]
+            if outcome.get("ok"):
+                return _result(outcome.get("image"), None)
+            return _result(None, outcome.get("error") or "图生图失败")
         if model_override:
             try:
                 self._apply_model_override(workflow, model_override)
@@ -3310,7 +3438,10 @@ class ComfyUI:
 
         graph = self._analyze(workflow)
         image_ids = graph.get("image_input_ids") or []
-        native_image_id = image_ids[0] if len(image_ids) == 1 else None
+        # Strict mode uses the topologically reachable native branch above; a
+        # workflow with no reachable native image input falls back to the generic
+        # encode branch instead of guessing from any single LoadImage node.
+        native_image_id = image_ids[0] if (len(image_ids) == 1 and not strict_mode) else None
 
         if cancel_event is not None and cancel_event.is_set():
             return _result(None, self.CANCELED_MESSAGE)
@@ -3504,6 +3635,19 @@ class ComfyUI:
             workflow = self._load_workflow()
         except Exception as exc:
             return _result(None, str(exc))
+        if self.is_native_img2img_strict():
+            graph = self._analyze(workflow)
+            image_nodes = [str(x) for x in (graph.get("image_input_ids") or [])]
+            if image_nodes:
+                ids_text = "、".join(image_nodes)
+                msg = (
+                    f"当前工作流「{metadata.get('workflow') or ''}」包含原生图像输入节点（{ids_text}），"
+                    "严格原生图生图模式下禁止用于文生图。请先切换到不含图像输入节点的文生图工作流，"
+                    "或在插件配置 workflow_settings 中关闭 native_img2img_strict（严格原生图生图）开关后重试。"
+                )
+                metadata["native_image_nodes"] = image_nodes
+                metadata["blocked"] = "txt2img_requires_no_native_image_input"
+                return _result(None, self._record_error(msg))
         try:
             params = normalize_generation_params(generation_params)
             if img_width is not None or img_height is not None:
@@ -4109,17 +4253,47 @@ class ComfyUI:
             base_params, _controls = self._sampler_defaults(workflow, graph, views)
             params_out.update(base_params)
             size = self._base_size(workflow, graph)
+            strict_enabled = self.is_native_img2img_strict()
+            native_ids = [str(x) for x in (graph.get("native_image_input_ids") or [])]
+            any_image_ids = [str(x) for x in (graph.get("image_input_ids") or [])]
+            strict_native_img2img = strict_enabled and bool(img2img) and bool(native_ids)
+            caps["native_img2img"] = bool(native_ids)
+            caps["native_img2img_strict"] = strict_enabled
+            caps["native_image_nodes"] = native_ids
 
             text = "" if prompt is None else str(prompt).strip()
-            if not text:
+            if strict_native_img2img:
+                ignored_parts = []
+                if text:
+                    ignored_parts.append("提示词")
+                if lora_selections:
+                    ignored_parts.append("LoRA 选择")
+                if generation_params not in (None, {}):
+                    ignored_parts.append("生成参数")
+                if width is not None or height is not None:
+                    ignored_parts.append("宽高")
+                warning = (
+                    "严格原生图生图模式：仅替换工作流图像输入节点（" + "、".join(native_ids) +
+                    "）为本次上传图像，工作流自带提示词、重绘力度、seed/步数/CFG 等参数全部保留"
+                )
+                if ignored_parts:
+                    warning += "；本次请求的" + "、".join(ignored_parts) + "会被忽略，不会写入工作流"
+                warnings.append(warning)
+            elif not text:
                 if img2img:
                     warnings.append("提示词为空，将沿用工作流自带提示词")
                 else:
                     errors.append("提示词不能为空")
             elif len(text) > MAX_PROMPT_LENGTH:
                 errors.append(f"提示词过长（最多 {MAX_PROMPT_LENGTH} 字符）")
+            if strict_enabled and not img2img and any_image_ids:
+                errors.append(
+                    "当前工作流包含原生图像输入节点（" + "、".join(any_image_ids) +
+                    "），严格原生图生图模式下禁止用于文生图；请先切换到不含图像输入节点的文生图工作流，"
+                    "或在插件配置 workflow_settings 中关闭 native_img2img_strict（严格原生图生图）开关后重试"
+                )
 
-            if lora_selections:
+            if lora_selections and not strict_native_img2img:
                 try:
                     ctx = self.get_lora_runtime_context(workflow_file)
                     if not ctx.get("supported"):
@@ -4154,7 +4328,7 @@ class ComfyUI:
 
             try:
                 norm_params = normalize_generation_params(generation_params)
-                if norm_params:
+                if norm_params and not strict_native_img2img:
                     if not graph.get("base_sampler_ids"):
                         errors.append("当前工作流不含可覆写的采样器参数: " + ", ".join(norm_params.keys()))
                     else:
@@ -4187,9 +4361,10 @@ class ComfyUI:
                                 errors.append(f"工作流不含可覆写的采样器参数: {key}")
                         params_out.update(norm_params)
             except ValueError as exc:
-                errors.append(str(exc))
+                if not strict_native_img2img:
+                    errors.append(str(exc))
 
-            if width is not None or height is not None:
+            if (width is not None or height is not None) and not strict_native_img2img:
                 try:
                     w, h = self.validate_dimensions(width, height, workflow=workflow)
                     size = {"width": w, "height": h}
@@ -4292,4 +4467,3 @@ def analyze_workflow(workflow, input_node_id=None, negative_node_id=None, output
         negative_node_id=negative_node_id,
         output_node_id=output_node_id,
     )
-
