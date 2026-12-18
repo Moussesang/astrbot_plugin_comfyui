@@ -62,6 +62,24 @@ body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.5 -app
 .drawer-foot a { text-decoration: none; }
 .toast { position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%); background: rgba(0,0,0,.78); color: #fff; padding: 8px 18px; border-radius: 999px; z-index: 99; font-size: 13px; }
 
+/* ---------- 右上角 ComfyUI 本机进程启停 ---------- */
+.header-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
+.header-actions .btn { white-space: nowrap; }
+.header-actions .btn:disabled:hover { border-color: var(--border); }
+.comfy-process-badge { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.process-notice { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px; margin: -4px 0 14px; padding: 9px 12px; border: 1px solid var(--border); border-left: 4px solid var(--ok); border-radius: 10px; background: var(--card); color: var(--text); font-size: 13px; }
+.process-notice[hidden] { display: none; }
+.process-notice.state-error { border-left-color: var(--danger); }
+.process-notice.state-error .process-notice-text { color: var(--danger); }
+.process-notice.state-pending { border-left-color: var(--warn); }
+.process-notice.state-pending .process-notice-text { color: var(--warn); }
+.process-notice-text { flex: 1 1 auto; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.process-notice .btn { flex: 0 0 auto; }
+@media (max-width: 760px) {
+  .page-header { flex-wrap: wrap; align-items: flex-start; gap: 10px; }
+  .header-actions { width: 100%; justify-content: flex-start; }
+}
+
 /* ---------- 全屏查看 lightbox ---------- */
 #lightbox {
   position: fixed;

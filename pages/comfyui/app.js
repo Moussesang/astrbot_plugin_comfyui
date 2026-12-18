@@ -77,6 +77,12 @@
     i2iDefaultsInFlight: "",
     drawerSeq: 0,
     favPending: {},
+    // ComfyUI 本机进程启停
+    comfyProcess: null,
+    comfyProcessLoaded: false,
+    comfyProcessError: "",
+    comfyProcessBusy: "",
+    comfyProcessSeq: 0,
   };
 
   /* ---------- 基础工具 ---------- */
@@ -117,8 +123,9 @@
     });
   }
 
-  function apiPost(endpoint, body) {
-    return withTimeout(bridge.apiPost(endpoint, body || {}), 30000, "请求 AstrBot WebUI 超时，请刷新后重试。").then(function (r) {
+  function apiPost(endpoint, body, timeoutMs) {
+    var limit = Number(timeoutMs) > 0 ? Number(timeoutMs) : 30000;
+    return withTimeout(bridge.apiPost(endpoint, body || {}), limit, "请求 AstrBot WebUI 超时，请刷新后重试。").then(function (r) {
       return normalize(r, "请求失败");
     });
   }
@@ -170,6 +177,7 @@
     if (!state.isAdmin && $("queueAll")) $("queueAll").checked = false;
     renderMonitor(st);
     syncStrictModeFromStatus(st, hasStatus);
+    renderComfyProcess();
   }
 
   /* ---------- 严格原生图生图模式开关 ---------- */
@@ -4114,6 +4122,187 @@
     });
   }
 
+  /* ---------- ComfyUI 本机进程启停（与 QQ 指令共用插件进程管理器） ---------- */
+  function comfyProcessPath(p) {
+    if (!p) return "";
+    var host = String(p.host || "").trim();
+    var port = String(p.port || "").trim();
+    return host && port ? host + ":" + port : "";
+  }
+
+  function hideComfyProcessNotice() {
+    var box = $("comfyProcessNotice");
+    var text = $("comfyProcessNoticeText");
+    if (box) {
+      box.hidden = true;
+      box.className = "process-notice";
+    }
+    if (text) text.textContent = "";
+  }
+
+  function showComfyProcessNotice(message, tone) {
+    var box = $("comfyProcessNotice");
+    var text = $("comfyProcessNoticeText");
+    if (!box || !text) return;
+    text.textContent = String(message || "").trim() || "操作完成";
+    box.className = "process-notice state-" + (tone || "success");
+    box.hidden = false;
+  }
+
+  function renderComfyProcess() {
+    var badge = $("comfyProcessBadge");
+    var startBtn = $("comfyStartBtn");
+    var stopBtn = $("comfyStopBtn");
+    if (!badge && !startBtn && !stopBtn) return;
+    var p = state.comfyProcessLoaded === true ? state.comfyProcess : null;
+    if (!p || typeof p !== "object") p = null;
+    var busy = String(state.comfyProcessBusy || "");
+    var running = !!(p && p.running === true);
+    var owned = !!(p && p.owned === true);
+    var canManage = !!(p && p.can_manage === true);
+    var enabled = !!(p && p.enabled !== false);
+    var local = !!(p && p.is_local !== false);
+    var path = comfyProcessPath(p);
+    var pid = p && p.owned_pid ? String(p.owned_pid) : "";
+    var configError = p && p.config_error ? String(p.config_error) : "";
+    var text = "进程：检测中…";
+    var cls = "badge badge-unknown";
+    var title = "正在读取本机 ComfyUI 进程状态";
+    if (!p) {
+      if (state.comfyProcessError) {
+        text = "进程：状态读取失败";
+        cls = "badge badge-bad";
+        title = String(state.comfyProcessError);
+      }
+    } else if (busy === "start") {
+      text = "进程：启动中…";
+      title = "正在启动 ComfyUI，等待端口监听（" + (path || "本机") + "）";
+    } else if (busy === "stop") {
+      text = "进程：停止中…";
+      title = "正在停止本插件启动的 ComfyUI 进程";
+    } else if (!enabled) {
+      text = "进程：启停已关闭";
+      title = "ComfyUI 启停功能已在插件配置 comfyui_process.enabled 中关闭";
+    } else if (!local) {
+      text = "进程：远程实例";
+      title = "当前地址 " + (path || "（未知）") + " 不是本机地址；WebUI 仅支持启停本机 ComfyUI";
+    } else if (running && owned) {
+      text = "进程：运行中（插件）";
+      cls = "badge badge-ok";
+      title = "本插件启动的 ComfyUI 正在运行" + (path ? "（" + path + "）" : "") + (pid ? "，PID：" + pid : "");
+    } else if (running) {
+      text = "进程：运行中（外部）";
+      cls = "badge badge-ok";
+      title = (path ? "端口 " + path + " " : "") + "有进程在监听，但不是本插件启动的进程，不能通过本页面停止";
+    } else if (owned) {
+      text = "进程：待停止";
+      title = "插件记录了自有进程" + (pid ? " PID " + pid : "") + "，但端口当前未监听；请先停止后重新启动";
+    } else if (configError) {
+      text = "进程：配置异常";
+      cls = "badge badge-bad";
+      title = "ComfyUI 启动配置异常：" + configError;
+    } else {
+      text = "进程：未运行";
+      title = "ComfyUI " + (path || "") + " 当前未监听";
+    }
+    if (badge) {
+      badge.textContent = text;
+      badge.className = cls + " comfy-process-badge";
+      badge.title = title;
+    }
+    var blocked = "";
+    if (busy) blocked = "正在执行 ComfyUI " + (busy === "start" ? "启动" : "停止") + "操作，请稍候";
+    else if (!p) blocked = state.comfyProcessError ? "进程状态读取失败，请刷新后重试" : "正在读取本机 ComfyUI 进程状态";
+    else if (!canManage) blocked = "仅 WebUI 管理员可启停 ComfyUI";
+    else if (!enabled) blocked = "ComfyUI 启停功能已在插件配置 comfyui_process.enabled 中关闭";
+    else if (!local) blocked = "当前 server_address 不是本机地址，仅支持启停本机 ComfyUI";
+    var startReason = blocked;
+    if (!startReason) {
+      if (running) startReason = owned ? "ComfyUI 已在运行，无需重复启动" : "端口已被非本插件启动的进程占用，不能重复启动";
+      else if (owned) startReason = "插件自有进程尚未退出，请先停止 ComfyUI";
+    }
+    var stopReason = blocked;
+    if (!stopReason && !owned) {
+      stopReason = running ? "当前 ComfyUI 不是本插件启动的进程，不能通过本页面停止" : "ComfyUI 当前未运行";
+    }
+    if (startBtn) {
+      startBtn.disabled = !!startReason;
+      startBtn.title = startReason || "启动本机 ComfyUI（与 QQ 指令共用进程管理器）";
+      startBtn.textContent = busy === "start" ? "启动中…" : "▶ 启动 ComfyUI";
+    }
+    if (stopBtn) {
+      stopBtn.disabled = !!stopReason;
+      stopBtn.title = stopReason || "停止本插件启动的 ComfyUI 进程（与 QQ 指令共用进程管理器）";
+      stopBtn.textContent = busy === "stop" ? "停止中…" : "■ 停止 ComfyUI";
+    }
+  }
+
+  function loadComfyProcess() {
+    var seq = ++state.comfyProcessSeq;
+    return apiGet("page/comfy-process-status").then(function (data) {
+      if (seq !== state.comfyProcessSeq) return data;
+      state.comfyProcess = data && typeof data === "object" ? data : {};
+      state.comfyProcessLoaded = true;
+      state.comfyProcessError = "";
+      renderComfyProcess();
+      return data;
+    }).catch(function (e) {
+      if (seq !== state.comfyProcessSeq) return null;
+      state.comfyProcess = null;
+      state.comfyProcessLoaded = false;
+      state.comfyProcessError = e && e.message ? String(e.message) : String(e || "读取失败");
+      renderComfyProcess();
+      return null;
+    });
+  }
+
+  function runComfyProcessAction(action) {
+    if (action !== "start" && action !== "stop") return Promise.resolve(null);
+    if (state.comfyProcessBusy) return Promise.resolve(null);
+    var p = state.comfyProcessLoaded === true ? state.comfyProcess : null;
+    if (!p || typeof p !== "object") {
+      toast("进程状态尚未读取，请稍后重试");
+      return Promise.resolve(null);
+    }
+    if (p.can_manage !== true) {
+      toast("仅 WebUI 管理员可启停 ComfyUI");
+      return Promise.resolve(null);
+    }
+    var isStart = action === "start";
+    var verb = isStart ? "启动" : "停止";
+    state.comfyProcessBusy = action;
+    renderComfyProcess();
+    showComfyProcessNotice("正在" + verb + " ComfyUI，请稍候…", "pending");
+    var configured = Number(isStart ? p.startup_timeout : p.stop_timeout);
+    if (!(configured > 0)) configured = isStart ? 120 : 20;
+    var timeoutMs = Math.max(30000, (configured + 30) * 1000);
+    var endpoint = isStart ? "page/comfy-process-start" : "page/comfy-process-stop";
+    return apiPost(endpoint, {}, timeoutMs).then(function (data) {
+      var message = data && data.message ? String(data.message) : ("ComfyUI " + verb + "请求已完成");
+      if (data && data.process && typeof data.process === "object") {
+        state.comfyProcess = data.process;
+        state.comfyProcessLoaded = true;
+        state.comfyProcessError = "";
+      }
+      state.comfyProcessBusy = "";
+      showComfyProcessNotice(message, "success");
+      toast(message.split("\n")[0].slice(0, 90));
+      renderComfyProcess();
+      loadComfyProcess();
+      loadStatus();
+      return data;
+    }).catch(function (e) {
+      var message = e && e.message ? String(e.message) : String(e || "操作失败");
+      state.comfyProcessBusy = "";
+      showComfyProcessNotice(message, "error");
+      toast(message.split("\n")[0].slice(0, 90));
+      renderComfyProcess();
+      loadComfyProcess();
+      loadStatus();
+      return null;
+    });
+  }
+
   /* ---------- 加载 ---------- */
   function loadStatus() {
     return apiGet("page/status").then(function (st) {
@@ -4146,6 +4335,7 @@
     loadLoras();
     loadHistory().catch(function () {});
     loadTagReverseInfo();
+    loadComfyProcess();
     loadI2iWorkflows().then(function () {
       loadI2iDefaults(i2iWorkflowValue());
       return loadI2iModels();
@@ -4167,6 +4357,12 @@
   /* ---------- 启动 ---------- */
   function bindEvents() {
     $("refreshBtn").addEventListener("click", loadAll);
+    var comfyStartBtn = $("comfyStartBtn");
+    if (comfyStartBtn) comfyStartBtn.addEventListener("click", function () { runComfyProcessAction("start"); });
+    var comfyStopBtn = $("comfyStopBtn");
+    if (comfyStopBtn) comfyStopBtn.addEventListener("click", function () { runComfyProcessAction("stop"); });
+    var comfyNoticeClose = $("comfyProcessNoticeClose");
+    if (comfyNoticeClose) comfyNoticeClose.addEventListener("click", hideComfyProcessNotice);
     var strictToggle = $("strictModeToggle");
     if (strictToggle) strictToggle.addEventListener("change", toggleStrictMode);
     window.addEventListener("resize", function () {
@@ -4349,7 +4545,10 @@
     loadTagReverseInfo: loadTagReverseInfo,
     loadI2iModels: loadI2iModels,
     fallbackCopy: fallbackCopy,
-    bindEvents: bindEvents
+    bindEvents: bindEvents,
+    loadComfyProcess: loadComfyProcess,
+    runComfyProcessAction: runComfyProcessAction,
+    renderComfyProcess: renderComfyProcess
   };
 
   function applyTheme(ctx) {

@@ -1,8 +1,19 @@
-# 更新日志（v2.0 → v4.0.2）
+# 更新日志（v2.0 → v4.0.3）
 
-> 本文件保留了旧版 README 中「更新日志」章节的原文（v2.0 → v3.1.7），并自 v3.2.0 起同步记录新版本说明；v4.0.2 为当前发布版本。
+> 本文件保留了旧版 README 中「更新日志」章节的原文（v2.0 → v3.1.7），并自 v3.2.0 起同步记录新版本说明；v4.0.3 为当前发布版本。
 > 每个版本同时在 [GitHub Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases) 发布，那里每个 tag 对应一个版本的更新说明。
 > 旧条目保留了未单独发 Release 的早期版本（v2.9.6、v2.9.3 … v2.0）和更详细的修复背景。
+
+---
+
+## v4.0.3
+
+### WebUI 右上角 ComfyUI 启停按钮
+
+- **WebUI 与 QQ 指令共用 ComfyUI 进程管理器。** 页面右上角新增「▶ 启动 ComfyUI」「■ 停止 ComfyUI」按钮与进程状态徽标；仅 WebUI 管理员可操作，复用 `_get_comfy_process_manager()` 与 `ComfyUIProcessManager`，QQ `/comfy_start`、`/comfy_stop`、`/comfy_status` 行为不变。
+- **状态与安全边界一致。** 进程状态通过 `page/comfy-process-status` 读取（仅返回启停所需字段，不暴露本机路径与日志位置），启停通过 `page/comfy-process-start` / `page/comfy-process-stop` 管理员接口执行并写审计日志；启用开关、仅本机地址、外部占用、非自有进程、配置异常等限制与 QQ 指令共用同一判断。
+- **操作反馈与防重复提交。** 启动 / 停止期间按钮禁用并显示「启动中… / 停止中…」与等待提示，请求超时按管理器配置的启动 / 停止超时放宽；成功或失败后显示可关闭的结果提示条并刷新进程 / 系统状态。非管理员只读，窄屏头部自动换行。
+- **资源版本刷新。** 页面静态资源与插件注册版本更新到 `4.0.3`，重载插件后加载新版页面。
 
 ---
 

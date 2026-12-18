@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""ComfyUI HTTP client, workflow graph helpers and generation API (v4.0.2).
+"""ComfyUI HTTP client, workflow graph helpers and generation API (v4.0.3).
 
 This module keeps the legacy public surface (ComfyUI methods and their return
 shapes) while adding graph-based workflow analysis, strict dimension/parameter

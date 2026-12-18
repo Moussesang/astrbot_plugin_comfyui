@@ -734,7 +734,7 @@ class ComfyUIProcessManager:
             raise ComfyUIProcessError("ComfyUI 启停功能已关闭（插件配置 comfyui_process.enabled）")
         host, port, is_local = self.host_port()
         if not is_local:
-            raise ComfyUIProcessError(f"server_address 指向 {host}:{port}，不是本机地址，不能从 QQ 指令启动 ComfyUI")
+            raise ComfyUIProcessError(f"server_address 指向 {host}:{port}，不是本机地址，不能从插件指令启动 ComfyUI")
         probe = self._probe_host(host)
         async with self._get_lock():
             # 每次启动自动清理超过保留期（默认 30 天）的旧启动日志
@@ -752,7 +752,7 @@ class ComfyUIProcessManager:
                         return f"ℹ️ ComfyUI 已在运行（{host}:{port}），无需重复启动\nPID：{pid}（插件自有进程）"
                     raise ComfyUIProcessError(
                         f"插件自有进程 PID {pid} 仍在运行，但端口 {host}:{port} 未监听；"
-                        "为避免重复启动已取消本次启动，请先执行 /comfy_stop 或检查该进程"
+                        "为避免重复启动已取消本次启动，请先停止 ComfyUI（/comfy_stop 或 WebUI 进程按钮）或检查该进程"
                     )
                 if status == "gone":
                     self._clear_state()
@@ -968,7 +968,7 @@ class ComfyUIProcessManager:
             raise ComfyUIProcessError("ComfyUI 启停功能已关闭（插件配置 comfyui_process.enabled）")
         host, port, is_local = self.host_port()
         if not is_local:
-            raise ComfyUIProcessError(f"server_address 指向 {host}:{port}，不是本机地址，不能从 QQ 指令关闭 ComfyUI")
+            raise ComfyUIProcessError(f"server_address 指向 {host}:{port}，不是本机地址，不能从插件指令关闭 ComfyUI")
         probe = self._probe_host(host)
         async with self._get_lock():
             state = self._current_state()

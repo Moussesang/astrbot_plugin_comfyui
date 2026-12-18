@@ -75,7 +75,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "4.0.2",
+    "4.0.3",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -1947,6 +1947,9 @@ class ComfyUIPlugin(Star):
         routes = (
             ("page/status", self.page_status, ["GET"], "ComfyUI 页面状态"),
             ("page/set-strict-mode", self.page_set_strict_mode, ["POST"], "ComfyUI 设置严格原生图生图模式"),
+            ("page/comfy-process-status", self.page_comfy_process_status, ["GET"], "ComfyUI 本机进程状态"),
+            ("page/comfy-process-start", self.page_comfy_process_start, ["POST"], "ComfyUI 启动本机进程"),
+            ("page/comfy-process-stop", self.page_comfy_process_stop, ["POST"], "ComfyUI 停止本机进程"),
             ("page/history", self.page_history, ["GET"], "ComfyUI 出图历史"),
             ("page/thumb", self.page_thumb, ["GET"], "ComfyUI 图片缩略图"),
             ("page/image", self.page_image, ["GET"], "ComfyUI 原图"),
@@ -2685,6 +2688,88 @@ class ComfyUIPlugin(Star):
                 data["comfy_alive"] = False
                 data["remote_error"] = str(exc)[:200]
         return self._page_ok(data)
+
+    @staticmethod
+    def _page_comfy_process_public(info) -> dict:
+        """只向前端返回启停所需的进程状态，不暴露本机路径与日志位置。"""
+        if not isinstance(info, dict):
+            return {}
+        keys = (
+            "enabled", "host", "port", "is_local", "running",
+            "owned", "owned_pid", "owned_status", "config_error",
+        )
+        return {key: info.get(key) for key in keys if key in info}
+
+    @staticmethod
+    def _page_comfy_process_timeout(mgr, key: str, default: int) -> int:
+        getter = getattr(mgr, "_timeout", None)
+        if callable(getter):
+            try:
+                value = int(getter(key, default))
+                if value > 0:
+                    return value
+            except (TypeError, ValueError):
+                pass
+        return int(default)
+
+    async def _page_comfy_process_payload(self, mgr, auth) -> dict:
+        info = await mgr.status()
+        data = self._page_comfy_process_public(info)
+        data["is_admin"] = bool(auth.is_admin)
+        data["can_manage"] = bool(auth.is_admin)
+        data["startup_timeout"] = self._page_comfy_process_timeout(mgr, "startup_timeout", 120)
+        data["stop_timeout"] = self._page_comfy_process_timeout(mgr, "stop_timeout", 20)
+        return data
+
+    async def page_comfy_process_status(self):
+        auth, allowed, message = await self._page_require()
+        if not allowed:
+            return self._page_error(message)
+        mgr = self._get_comfy_process_manager()
+        if mgr is None:
+            return self._page_error("进程管理模块不可用，请查看插件日志")
+        try:
+            data = await self._page_comfy_process_payload(mgr, auth)
+        except Exception as exc:
+            logger.error(f"[ComfyUI] ❌ WebUI 读取进程状态失败: {exc}")
+            return self._page_error(f"读取 ComfyUI 进程状态失败：{exc}")
+        return self._page_ok(data)
+
+    async def _page_comfy_process_action(self, action: str):
+        is_start = action == "start"
+        audit_action = "comfy_process_start" if is_start else "comfy_process_stop"
+        verb = "启动" if is_start else "停止"
+        auth, allowed, message = await self._page_require(admin_only=True, action=audit_action)
+        if not allowed:
+            return self._page_error(message)
+        mgr = self._get_comfy_process_manager()
+        if mgr is None:
+            await self._page_audit(auth, audit_action, False, "进程管理模块不可用")
+            return self._page_error("进程管理模块不可用，请查看插件日志")
+        identity = str(getattr(auth, "identity", "") or "")
+        logger.info(f"[ComfyUI] 管理员 {identity} 请求通过 WebUI {verb} ComfyUI")
+        try:
+            handler = mgr.start if is_start else mgr.stop
+            msg = await handler()
+        except Exception as exc:
+            detail = str(exc)
+            logger.error(f"[ComfyUI] ❌ WebUI {verb} ComfyUI 失败: {detail}")
+            await self._page_audit(auth, audit_action, False, detail)
+            return self._page_error(f"{verb} ComfyUI 失败：{detail}")
+        logger.info(f"[ComfyUI] ✅ 管理员 {identity} 通过 WebUI {verb} ComfyUI：{msg}")
+        await self._page_audit(auth, audit_action, True, msg)
+        data = {"message": str(msg or f"ComfyUI {verb}完成")}
+        try:
+            data["process"] = await self._page_comfy_process_payload(mgr, auth)
+        except Exception as exc:
+            logger.warning(f"[ComfyUI] ⚠️ WebUI {verb} ComfyUI 后读取进程状态失败: {exc}")
+        return self._page_ok(data)
+
+    async def page_comfy_process_start(self):
+        return await self._page_comfy_process_action("start")
+
+    async def page_comfy_process_stop(self):
+        return await self._page_comfy_process_action("stop")
 
     def _page_strict_mode_enabled(self) -> bool:
         api = getattr(self, "api", None)

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ComfyUI 画图</title>
-  <link rel="stylesheet" href="./style.css?v=4.0.2" />
+  <link rel="stylesheet" href="./style.css?v=4.0.3" />
   <style>
     .size-editor { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; }
     .size-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #6b7280); }
@@ -25,9 +25,17 @@
         <span id="statusBadge" class="badge badge-unknown">检测中…</span>
       </div>
       <div class="header-actions">
+        <span id="comfyProcessBadge" class="badge badge-unknown comfy-process-badge" role="status" aria-live="polite">进程：检测中…</span>
+        <button id="comfyStartBtn" class="btn btn-ghost btn-small" type="button" title="正在读取本机 ComfyUI 进程状态" disabled>▶ 启动 ComfyUI</button>
+        <button id="comfyStopBtn" class="btn btn-ghost btn-small" type="button" title="正在读取本机 ComfyUI 进程状态" disabled>■ 停止 ComfyUI</button>
         <button id="refreshBtn" class="btn btn-ghost" type="button" title="刷新">⟳ 刷新</button>
       </div>
     </header>
+
+    <div id="comfyProcessNotice" class="process-notice" role="status" aria-live="polite" hidden>
+      <span id="comfyProcessNoticeText" class="process-notice-text"></span>
+      <button id="comfyProcessNoticeClose" class="btn btn-ghost btn-small" type="button">关闭</button>
+    </div>
 
     <div class="page-body">
       <aside class="side-nav" id="sideNav">
@@ -536,6 +544,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./app.js?v=4.0.2"></script>
+  <script src="./app.js?v=4.0.3"></script>
 </body>
 </html>

@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 图片反推 tag · 让 LLM 当你的分镜导演**
 
-`v4.0.2` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v4.0.3` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -35,7 +35,7 @@
 
 ## 一、设计取舍
 
-**v4.0.2 以 v4.0.1 的 WebUI 生成工作台为基础，新增严格原生图生图模式并修复历史筛选下拉显示；参数覆写仍只作用于能确认的图节点。**
+**v4.0.3 在 v4.0.2 的严格原生图生图与 WebUI 生成工作台基础上，新增 WebUI 右上角 ComfyUI 启停按钮并接入与 QQ 指令共用的进程管理器；参数覆写仍只作用于能确认的图节点。**
 
 文生图 / 图生图面板可调整基础采样器的 seed、steps、CFG、sampler、scheduler，以及基础潜空间的宽高，并从当前工作流列出 LoRA 与模型候选。多阶段工作流中的高清修复等后续采样阶段保持原有参数，不会被改成同一组值；原生图生图的 `KSamplerAdvanced` 通过 `add_noise` / `start_at_step` 表达重绘，而不是写入并不存在的 `denoise` 输入。识别不到可安全覆写的节点时，面板会隐藏该能力或由后端拒绝，避免写坏工作流。除标准 `KSampler` / `KSamplerAdvanced` 外，类名包含 `KSampler` 且带 `latent_image` 输入的自定义包装节点（如 `XB_KSampler`）会按连接结构识别为采样器，参与提示词、参数、尺寸与图生图处理；无法确认结构的其他自定义节点仍保持原样。
 
@@ -69,7 +69,7 @@
 | **超时与取消** | 等待出图时长可配；取消按 prompt_id 定向删除排队项或中断运行项，预取消不会再提交 |
 | **图生图重绘** | 通用工作流自动上传并接入 `LoadImage + VAEEncode`；原生图生图工作流按采样器上游连线识别图像输入（含多 `LoadImage` / `ReferenceLatent` 分支），严格模式下只替换上传图并保留原图画布与专用采样阶段 |
 | **标签自净** | `<pic>` `<think>` `<render>` `<final>` `<system_reminder>` 等包裹标签剥离；历史清理保留思考 / 图片 / 工具等非文本 parts |
-| **进程启停** | 仅结束经进程指纹核验、由插件启动的自有进程；外部进程占用端口时只报错，不再按端口误杀 |
+| **进程启停** | WebUI 右上角按钮与 QQ `/comfy_start` / `/comfy_stop` 指令共用进程管理器（仅 WebUI 管理员可操作）；仅结束经进程指纹核验、由插件启动的自有进程；外部进程占用端口时只报错，不再按端口误杀 |
 | **启动日志清理** | 启动时清理超过 30 天的 `comfyui_*.log`，可配置保留天数，不删除非日志文件 |
 | **远程鉴权** | 可选 API Key、认证头、附加请求头、TLS 校验与查询超时，所有引擎 HTTP 请求统一使用 |
 
@@ -226,6 +226,7 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 | 页面 | 主要能力 |
 | :--- | :--- |
 | **文生图** | 状态与系统监控、切换当前工作流与模型、提示词 / LoRA / 生成参数、尺寸、预检、生成 / 停止、队列、历史画廊 |
+| **右上角进程按钮** | 进程状态徽标与「▶ 启动 ComfyUI」「■ 停止 ComfyUI」按钮；仅 WebUI 管理员可操作，与 QQ `/comfy_start` / `/comfy_stop` 共用进程管理器 |
 | **图生图** | 上传或选历史图 → 提示词（可留空）+ 重绘力度（0–100%）+ 可选 LoRA / 参数 / 宽高；可临时选择本次工作流与模型 |
 | **图生图 — 严格模式** | 工作流含接入采样器的图像输入节点时，图生图页签顶部显示「严格原生图生图模式」开关（默认开启）；只替换上传图，忽略本次附加的提示词、重绘力度、LoRA、生成参数、尺寸与模型选择，保留工作流自带提示词、采样参数与全部连线 |
 | **反推** | 上传或选历史图 → 选择反推工作流 → 在线查询开关 → 分类 tag；可编辑 tag 并写入文生图 / 图生图输入框 |
@@ -233,6 +234,8 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 图生图的工作流与模型下拉框只影响本次页面重绘，不会切换文生图当前工作流，也不写回工作流 JSON。
 
 严格原生图生图模式由 `workflow_settings.native_img2img_strict` 控制（缺省为 `true`）。开启后，含接入采样器上游图像输入节点的工作流（按连线拓扑识别，支持不同节点 ID、多个 `LoadImage` 与 `ReferenceLatent` 等参考图 conditioning 分支）在图生图时只把本次上传图像写入这些图像输入节点，工作流自带的提示词、denoise、seed、步数、CFG、LoRA、连线与模型全部保持原样；页面 / QQ / LLM 附加的提示词、重绘力度、LoRA、生成参数、宽高与模型选择不会写入工作流。该模式同时禁止用含图像输入节点的工作流作文生图（WebUI、QQ 指令与 LLM 自动绘图 / 工具入口统一拦截）。开关位于「图生图」页签顶部，仅管理员可切换并保存到配置，保存后后续预检与生成即时生效；非管理员只读。关闭开关可恢复旧版原生图生图注入（写入提示词与首个采样节点重绘力度）。
+
+WebUI 右上角显示 ComfyUI 进程状态徽标与「▶ 启动 ComfyUI」「■ 停止 ComfyUI」按钮：仅 WebUI 管理员可用，请求分别调用 `page/comfy-process-start` / `page/comfy-process-stop`，复用 QQ 指令的 `ComfyUIProcessManager` 与同一套本机 / 自有进程判断；操作期间按钮禁用并显示进行中提示，成功或失败后显示可关闭的结果提示条并刷新进程与系统状态。非管理员只读；`comfyui_process.enabled=false` 或 `server_address` 非本机地址时按钮禁用。
 
 出图历史的工作流、模型、来源筛选是受控下拉列表：选中某项后再次点击或展开仍会显示全部候选项，无需先清空输入框；在输入框中输入文字才会过滤候选项，清空输入或重置筛选恢复全部，列表关闭不改变已选筛选条件。v4.0.2 起下拉选项按内容自适应宽度并限制在视口内，长工作流名与模型路径可完整换行显示，加大行距与点击区域，悬停可查看完整名称；菜单靠近视口右侧或底部时自动回收、上翻并限制高度。
 
@@ -419,7 +422,7 @@ QQ 侧与 WebUI 侧的身份和权限分开：
 
 ### 7.6 ComfyUI 进程启停 `comfyui_process`
 
-管理员可在 QQ 里用指令启动 / 关闭本机 ComfyUI（仅当 `server_address` 为本机地址时可用）：
+管理员可在 QQ 里用指令，或在 WebUI 右上角用按钮启动 / 关闭本机 ComfyUI（仅当 `server_address` 为本机地址时可用；WebUI 按钮只对 `control.webui_admin_users` 管理员开放，与 QQ 指令共用同一进程管理器）：
 
 - `/comfy_start`（别名 `/comfy启动`、`/启动comfyui`）：启动并等待端口可连接
 - `/comfy_stop`（别名 `/comfy关闭`、`/关闭comfyui`、`/停止comfyui`）：只结束由本插件启动、且 PID / 进程创建时间 / 命令行指纹核验通过的自有进程树；端口被外部进程占用时返回错误，**不会按端口杀掉无关进程**
@@ -427,7 +430,7 @@ QQ 侧与 WebUI 侧的身份和权限分开：
 
 | 配置项 | 默认值 | 说明 |
 | :--- | :--- | :--- |
-| `enabled` | `true` | 是否允许用 QQ 指令启停 |
+| `enabled` | `true` | 是否允许用 QQ 指令与 WebUI 按钮启停 |
 | `comfyui_dir` | 空 | ComfyUI 便携版根目录（里面有 `ComfyUI` 与 `python_embeded`，如 `E:/AI`），也可填 `E:/AI/ComfyUI` 或批处理文件路径 |
 | `launch_script` | 空 | 可选，显式指定启动脚本（如 `E:/AI/AutoLaunch_ComfyUI.bat`），优先于自动查找 |
 | `launch_args` | `--reserve-vram 2.0 --enable-dynamic-vram --auto-launch --port {port}` | 直接以 `python_embeded/python.exe main.py` 启动时传给 `main.py` 的参数，`{port}` 替换为端口 |
@@ -438,7 +441,7 @@ QQ 侧与 WebUI 侧的身份和权限分开：
 
 启动方式识别顺序：`launch_script` → `comfyui_dir` 根目录下的 `AutoLaunch_ComfyUI.bat`（或其它含 `comfy` 的批处理）→ `python_embeded/python.exe main.py <launch_args>`。使用启动脚本时，脚本内 `--port` 要与 `port` 一致；脚本原有参数不会被改动。启动日志保存在插件数据目录的 `logs/comfyui_<时间>.log`；启动失败时回复附带日志末尾。进程状态写入 `logs/comfyui_process_state.json`。
 
-**已知限制**：若启动脚本自行分离（detach）出新的独立进程，插件可能无法取得可追踪的 PID / 指纹，`/comfy_stop` 会给出无法安全确认的提示，而不会猜测并杀进程。日志清理只在启动时执行，没有常驻定时器；POSIX 下的进程指纹实现尚未在真实 Linux / macOS 主机验证。
+**已知限制**：若启动脚本自行分离（detach）出新的独立进程，插件可能无法取得可追踪的 PID / 指纹，`/comfy_stop` 会给出无法安全确认的提示，而不会猜测并杀进程；QQ `/comfy_stop` 与 WebUI 停止按钮都会给出无法安全确认的提示。日志清理只在启动时执行，没有常驻定时器；POSIX 下的进程指纹实现尚未在真实 Linux / macOS 主机验证。
 
 ### 7.7 反推与页面图生图 `tag_reverse`
 
@@ -550,7 +553,7 @@ data/plugin_data/astrbot_plugin_comfyui/
 └── logs/                           # ComfyUI 启动日志与进程状态；启动时清理过旧日志
 ```
 
-后台配置由 AstrBot 管理，升级插件代码不会丢。**升级到 v4.0.2 前先备份插件目录与 `plugin_data/astrbot_plugin_comfyui`**，替换代码后在 WebUI 重载插件；首次升级请填写 `control.webui_admin_users`（Dashboard 用户名），并按需检查 `remote_api`、`workflow_settings.max_backups`、`workflow_settings.native_img2img_strict`、`comfyui_process.log_retention_days` 新配置。历史 `history.jsonl` 的旧记录缺少新字段时按缺省处理；步骤 / LoRA sidecar 以当前工作流文件名匹配，重命名工作流请使用 WebUI 的管理功能以同步搬移附属文件。
+后台配置由 AstrBot 管理，升级插件代码不会丢。**升级到 v4.0.3 前先备份插件目录与 `plugin_data/astrbot_plugin_comfyui`**，替换代码后在 WebUI 重载插件。本次 v4.0.3 没有新增配置项；从更早版本升级时，请按需检查 `control.webui_admin_users`（Dashboard 用户名）、`remote_api`、`workflow_settings.max_backups`、`workflow_settings.native_img2img_strict`、`comfyui_process.log_retention_days` 等配置。历史 `history.jsonl` 的旧记录缺少新字段时按缺省处理；步骤 / LoRA sidecar 以当前工作流文件名匹配，重命名工作流请使用 WebUI 的管理功能以同步搬移附属文件。
 
 **从 v1.x 升级**：把旧插件目录 `workflow/` 里的 `.json` 挪到 `plugin_data/.../workflow/`，重载两次即可。
 
@@ -558,7 +561,7 @@ data/plugin_data/astrbot_plugin_comfyui/
 
 ## 十、更新日志
 
-当前发布版本为 **v4.0.2**，对应 `metadata.yaml`；更新日志见 [CHANGELOG.md](CHANGELOG.md)。Releases 中的 tag（`vX.Y.Z`）与 `metadata.yaml` 的 `version` 一一对应，插件市场详情页的「更新日志」页签读取它。
+当前发布版本为 **v4.0.3**，对应 `metadata.yaml`；更新日志见 [CHANGELOG.md](CHANGELOG.md)。Releases 中的 tag（`vX.Y.Z`）与 `metadata.yaml` 的 `version` 一一对应，插件市场详情页的「更新日志」页签读取它。
 
 - 仓库版本与日志：[Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases)
 - 完整日志（v2.0 起）：[CHANGELOG.md](CHANGELOG.md)
