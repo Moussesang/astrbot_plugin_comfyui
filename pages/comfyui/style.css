@@ -346,3 +346,22 @@ textarea:focus-visible, a:focus-visible {
   .modal-body { padding: 10px; }
   .wf-section { padding: 10px; }
 }
+
+
+/* ================= v4.1.0 风格预设 / 实时进度 / 批量抽卡 ================= */
+.preset-bar { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px; margin-bottom: 12px; padding: 10px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); }
+.batch-select-wrap { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); }
+.batch-select-wrap select { background: var(--bg); color: var(--text); border: 1px solid var(--border); border-radius: 8px; padding: 6px 8px; font: inherit; }
+.live-progress { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--bg); display: flex; flex-direction: column; gap: 6px; }
+.live-progress-bar { width: 100%; height: 8px; border-radius: 999px; background: var(--border); overflow: hidden; }
+.live-progress-fill { height: 100%; background: var(--primary); transition: width .2s ease; }
+.live-progress-preview { max-width: 240px; max-height: 240px; border-radius: 8px; border: 1px solid var(--border); object-fit: contain; align-self: flex-start; }
+.batch-result-grid { margin-top: 12px; display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 10px; }
+.batch-card { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: var(--bg); display: flex; flex-direction: column; }
+.batch-card img { width: 100%; aspect-ratio: 1; object-fit: cover; display: block; cursor: pointer; background: var(--primary-weak); }
+.batch-card-actions { display: flex; gap: 4px; padding: 6px; flex-wrap: wrap; justify-content: space-between; }
+.batch-card-actions .btn { flex: 1 1 auto; padding: 3px 6px; font-size: 11px; }
+
+/* 修复深色模式下原生 <select> 下拉选项发白的问题 */
+select, select option { background-color: var(--card); color: var(--text); }
+.preset-modal { width: min(640px, 96vw); }

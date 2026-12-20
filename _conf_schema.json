@@ -64,6 +64,13 @@
         "hint": "默认开启。开启时图生图请求的附加提示词、重绘力度、LoRA、生成参数与尺寸会被忽略，不会写入工作流；用此类工作流做文生图会被拦截并提示切换工作流或关闭本开关。",
         "default": true,
         "obvious_hint": true
+      },
+      "auto_free_vram_on_switch": {
+        "title": "切换工作流/模型前自动释放显存",
+        "description": "开启后，在 WebUI 切换工作流或切换 Checkpoint/UNet 前先向 ComfyUI 发送 POST /free 卸载模型并释放显存，降低低显存环境 OOM 风险。",
+        "type": "bool",
+        "default": false,
+        "hint": "默认关闭；频繁切换 SDXL / Flux 等大模型时建议开启"
       }
     }
   },
@@ -468,6 +475,12 @@
         "description": "查询队列/状态/上传等短请求的超时时间",
         "type": "int",
         "default": 30
+      },
+      "fallback_servers": {
+        "title": "备用 ComfyUI 服务地址（多后端池）",
+        "description": "可选；一行一个备用 ComfyUI 地址（如 192.168.1.20:8188）。配置后自动按队列负载分流并在主节点离线时故障转移。",
+        "type": "text",
+        "default": ""
       }
     }
   }

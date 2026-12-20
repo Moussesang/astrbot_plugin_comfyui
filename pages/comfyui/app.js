@@ -83,6 +83,9 @@
     comfyProcessError: "",
     comfyProcessBusy: "",
     comfyProcessSeq: 0,
+    pollTimers: {},
+    presets: [],
+    freeVramBusy: false,
   };
 
   /* ---------- 基础工具 ---------- */
@@ -174,6 +177,9 @@
     state.isAdmin = !!(st && st.is_admin === true);
     var allWrap = $("queueAllWrap");
     if (allWrap) allWrap.hidden = !state.isAdmin;
+    if ($("comfyFreeVramBtn")) $("comfyFreeVramBtn").hidden = !state.isAdmin;
+    if ($("presetSaveBtn")) $("presetSaveBtn").hidden = !state.isAdmin;
+    if ($("presetDelBtn")) $("presetDelBtn").hidden = !state.isAdmin;
     if (!state.isAdmin && $("queueAll")) $("queueAll").checked = false;
     renderMonitor(st);
     syncStrictModeFromStatus(st, hasStatus);
@@ -1773,7 +1779,57 @@
     return body;
   }
 
+  function renderLiveProgress(prefix, task) {
+    var wrap = $(prefix + "ProgressWrap"), fill = $(prefix + "ProgressFill"), text = $(prefix + "ProgressText"), prev = $(prefix + "ProgressPreview");
+    if (!wrap) return;
+    var active = task && (task.status === "queued" || task.status === "generating" || task.status === "running");
+    var prog = task && task.progress && typeof task.progress === "object" ? task.progress : null;
+    if (!active || !prog || (!prog.node_id && !prog.max_steps && !prog.preview)) {
+      wrap.hidden = true;
+      if (prev) { prev.hidden = true; prev.removeAttribute("src"); }
+      return;
+    }
+    wrap.hidden = false;
+    var pct = Number(prog.percent || 0);
+    if (fill) fill.style.width = Math.max(0, Math.min(100, pct)) + "%";
+    if (text) {
+      var label = prog.node_title || prog.node_id || "执行中";
+      text.textContent = prog.max_steps > 0 ? (label + " · " + prog.step + "/" + prog.max_steps + " (" + pct + "%)") : ("正在执行：" + label);
+    }
+    if (prev) {
+      if (prog.preview) { prev.src = prog.preview; prev.hidden = false; }
+      else { prev.hidden = true; }
+    }
+  }
+
+  function renderBatchResults(files) {
+    var grid = $("batchResultGrid");
+    if (!grid) return;
+    grid.textContent = "";
+    if (!Array.isArray(files) || files.length < 1) { grid.hidden = true; return; }
+    grid.hidden = false;
+    files.forEach(function (file, idx) {
+      var card = document.createElement("div"); card.className = "batch-card";
+      var img = document.createElement("img"); img.alt = "结果 " + (idx + 1);
+      apiGet("page/thumb", { file: file, size: 512 }).then(function (r) { if (r && r.data_url) img.src = r.data_url; }).catch(function () {});
+      img.addEventListener("click", function () { loadHistory(file).catch(function () {}); });
+      var acts = document.createElement("div"); acts.className = "batch-card-actions";
+      var bI2i = document.createElement("button"); bI2i.type = "button"; bI2i.className = "btn btn-ghost"; bI2i.textContent = "图生图";
+      bI2i.addEventListener("click", function () { setSource("i2iSource", { file: file }); switchPanel("img2img"); toast("已载入到图生图"); });
+      var bRev = document.createElement("button"); bRev.type = "button"; bRev.className = "btn btn-ghost"; bRev.textContent = "反推";
+      bRev.addEventListener("click", function () { setSource("revSource", { file: file }); switchPanel("reverse"); toast("已载入到反推页"); });
+      var bView = document.createElement("button"); bView.type = "button"; bView.className = "btn btn-ghost"; bView.textContent = "详情";
+      bView.addEventListener("click", function () { loadHistory(file).catch(function () {}); });
+      acts.appendChild(bI2i); acts.appendChild(bRev); acts.appendChild(bView);
+      card.appendChild(img); card.appendChild(acts); grid.appendChild(card);
+    });
+  }
+
   function renderGenerationResult(result) {
+    renderLiveProgress("gen", result);
+    if (result && Array.isArray(result.files) && result.files.length > 0 && (result.status === "completed" || result.status === "canceled")) {
+      renderBatchResults(result.files);
+    }
     var box = $("generationResult");
     box.textContent = "";
     if (!result) return;
@@ -1864,7 +1920,10 @@
       toast("参数无效：" + (e.message || e));
       return;
     }
-    var payload = { prompt: prompt, loras: loras, params: params };
+    var batchSel = $("genBatchCount");
+    var batchCount = batchSel ? Math.max(1, Math.min(4, parseInt(batchSel.value, 10) || 1)) : 1;
+    var payload = { prompt: prompt, loras: loras, params: params, batch_count: batchCount };
+    if ($("batchResultGrid")) { $("batchResultGrid").hidden = true; $("batchResultGrid").textContent = ""; }
     var preBody = buildTxt2imgPreflight(prompt, loras, params);
     var btn = $("generateBtn");
     state.submitting = true;
@@ -2741,7 +2800,7 @@
     a.click();
     removeNode(a);
     if (revokeAfter && typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
-      window.setTimeout(function () { try { URL.revokeObjectURL(href); } catch (e) { /* ignore */ } }, 1000);
+      window.setTimeout(function () { try { URL.revokeObjectURL(href); } catch (e) { /* ignore */ } }, 60000);
     }
   }
 
@@ -3356,35 +3415,50 @@
   }
 
   /* ================= 通用任务轮询 ================= */
+  function clearPollTimer(key) {
+    if (state.pollTimers && state.pollTimers[key]) {
+      window.clearTimeout(state.pollTimers[key]);
+      delete state.pollTimers[key];
+    }
+  }
+
   function pollTask(taskId, onUpdate, opts) {
     opts = opts || {};
-    var tries = 0;
-    var errors = 0;
+    var key = opts.key || String(taskId);
+    clearPollTimer(key);
+    var tries = 0, errors = 0, stopped = false;
     function tick() {
+      if (stopped) return;
       tries += 1;
       if (tries > (opts.maxTries || 900)) {
+        clearPollTimer(key);
         onUpdate({ status: "failed", message: "状态轮询已达上限，请检查 ComfyUI 队列。" });
         stopQueuePollIfIdle();
         return;
       }
       apiGet("page/generation-status", { task_id: taskId }).then(function (task) {
+        if (stopped) return;
         errors = 0;
         if (task.status === "queued" || task.status === "generating" || task.status === "running" || task.status === "canceling") {
           onUpdate(task);
           ensureQueuePoll();
-          window.setTimeout(tick, 1200);
+          state.pollTimers[key] = window.setTimeout(tick, 1200);
           return;
         }
+        clearPollTimer(key);
         onUpdate(task);
         stopQueuePollIfIdle();
       }).catch(function (e) {
+        if (stopped) return;
         errors += 1;
-        if (errors < 3) { window.setTimeout(tick, 1800); return; }
+        if (errors < 3) { state.pollTimers[key] = window.setTimeout(tick, 1800); return; }
+        clearPollTimer(key);
         onUpdate({ status: "failed", message: (e.message || "读取任务状态失败") + "；请检查 ComfyUI 队列。" });
         stopQueuePollIfIdle();
       });
     }
     tick();
+    return function cancelPoll() { stopped = true; clearPollTimer(key); };
   }
 
   /* ================= 图生图 ================= */
@@ -3560,6 +3634,7 @@
   }
 
   function renderI2iResult(task) {
+    renderLiveProgress("i2i", task);
     var box = $("i2iResult");
     box.textContent = "";
     if (!task) return;
@@ -4289,6 +4364,7 @@
       toast(message.split("\n")[0].slice(0, 90));
       renderComfyProcess();
       loadComfyProcess();
+    loadPresets();
       loadStatus();
       return data;
     }).catch(function (e) {
@@ -4325,6 +4401,212 @@
       return null;
     });
   }
+  function loadPresets() {
+    var sel = $("presetSelect");
+    if (!sel) return Promise.resolve([]);
+    return apiGet("page/presets").then(function (data) {
+      state.presets = (data && Array.isArray(data.items)) ? data.items : [];
+      var keep = sel.value;
+      sel.textContent = "";
+      var head = document.createElement("option");
+      head.value = "";
+      head.textContent = state.presets.length ? "选择风格预设…" : "暂无风格预设";
+      sel.appendChild(head);
+      state.presets.forEach(function (p) {
+        var opt = document.createElement("option");
+        opt.value = p.name;
+        opt.textContent = "#" + p.name + (p.description ? " — " + p.description : "");
+        sel.appendChild(opt);
+      });
+      if (keep && state.presets.some(function (p) { return p.name === keep; })) sel.value = keep;
+      syncPresetButtons();
+      return state.presets;
+    }).catch(function () { state.presets = []; syncPresetButtons(); return []; });
+  }
+  function syncPresetButtons() {
+    var sel = $("presetSelect");
+    var hasPick = !!(sel && sel.value);
+    if ($("presetApplyBtn")) $("presetApplyBtn").disabled = !hasPick;
+    if ($("presetDelBtn")) $("presetDelBtn").disabled = !hasPick || !state.isAdmin;
+  }
+  function applySelectedPreset() {
+    var sel = $("presetSelect");
+    if (!sel || !sel.value) return;
+    var preset = state.presets.find(function (p) { return p.name === sel.value; });
+    if (!preset) return;
+    var parts = [];
+    if (preset.positive_prefix) parts.push(preset.positive_prefix);
+    var cur = ($("drawPrompt") && $("drawPrompt").value || "").trim();
+    if (cur) parts.push(cur);
+    if (preset.positive_suffix) parts.push(preset.positive_suffix);
+    if ($("drawPrompt") && parts.length) $("drawPrompt").value = parts.join(", ");
+    if (preset.width && preset.height) {
+      if ($("sizeW")) $("sizeW").value = String(preset.width);
+      if ($("sizeH")) $("sizeH").value = String(preset.height);
+      syncRatio("");
+    }
+    if (preset.params && typeof preset.params === "object") {
+      var p = preset.params;
+      if (p.steps != null && $("genSteps") && !$("genSteps").disabled) $("genSteps").value = String(p.steps);
+      if (p.cfg != null && $("genCfg") && !$("genCfg").disabled) $("genCfg").value = String(p.cfg);
+      if (p.sampler_name && $("genSampler") && !$("genSampler").disabled) setParamSelectValue($("genSampler"), p.sampler_name);
+      if (p.scheduler && $("genScheduler") && !$("genScheduler").disabled) setParamSelectValue($("genScheduler"), p.scheduler);
+    }
+    toast("已应用风格预设：#" + preset.name);
+  }
+  var presetDelArmed = "";
+  var presetDelTimer = null;
+
+  function setPresetMsg(text, kind) {
+    var box = $("presetMsg");
+    if (!box) return;
+    if (!text) { box.hidden = true; box.textContent = ""; box.className = "wf-msg hint"; return; }
+    box.hidden = false;
+    box.className = "wf-msg " + (kind === "error" ? "state-error" : (kind === "ok" ? "state-ok" : "state-pending"));
+    box.textContent = String(text);
+  }
+
+  function openPresetModal() {
+    if (!state.isAdmin) { toast("仅管理员可新建或编辑风格预设"); return; }
+    var modal = $("presetModal");
+    if (!modal) return;
+    setPresetMsg("", "");
+    var sel = $("presetSelect");
+    var pickedName = sel && sel.value ? sel.value : "";
+    var existing = pickedName ? state.presets.find(function (p) { return p.name === pickedName; }) : null;
+    if (existing) {
+      $("presetNameInput").value = existing.name || "";
+      $("presetDescInput").value = existing.description || "";
+      $("presetPrefixInput").value = existing.positive_prefix || "";
+      $("presetSuffixInput").value = existing.positive_suffix || "";
+      $("presetWInput").value = existing.width ? String(existing.width) : "";
+      $("presetHInput").value = existing.height ? String(existing.height) : "";
+    } else {
+      $("presetNameInput").value = "";
+      $("presetDescInput").value = "";
+      $("presetPrefixInput").value = ($("drawPrompt") && $("drawPrompt").value || "").trim();
+      $("presetSuffixInput").value = "";
+      var curW = parseInt(($("sizeW") && $("sizeW").value) || "", 10) || "";
+      var curH = parseInt(($("sizeH") && $("sizeH").value) || "", 10) || "";
+      $("presetWInput").value = (curW && curH) ? String(curW) : "";
+      $("presetHInput").value = (curW && curH) ? String(curH) : "";
+    }
+    modal.hidden = false;
+    try { $("presetNameInput").focus(); } catch (e) {}
+  }
+
+  function closePresetModal() {
+    var modal = $("presetModal");
+    if (modal) modal.hidden = true;
+  }
+
+  function clearPresetModalForm() {
+    ["presetNameInput", "presetDescInput", "presetPrefixInput", "presetSuffixInput", "presetWInput", "presetHInput"].forEach(function (id) {
+      if ($(id)) $(id).value = "";
+    });
+    setPresetMsg("", "");
+    try { $("presetNameInput").focus(); } catch (e) {}
+  }
+
+  function submitPresetModal() {
+    if (!state.isAdmin) { toast("仅管理员可保存风格预设"); return; }
+    var name = String(($("presetNameInput") && $("presetNameInput").value) || "").trim();
+    if (!name) { setPresetMsg("请填写预设名称（1-40 位中英文、数字、下划线或连字符）。", "error"); return; }
+    var desc = String(($("presetDescInput") && $("presetDescInput").value) || "").trim();
+    var prefix = String(($("presetPrefixInput") && $("presetPrefixInput").value) || "").trim();
+    var suffix = String(($("presetSuffixInput") && $("presetSuffixInput").value) || "").trim();
+    var rawW = String(($("presetWInput") && $("presetWInput").value) || "").trim();
+    var rawH = String(($("presetHInput") && $("presetHInput").value) || "").trim();
+    if (!!rawW !== !!rawH) { setPresetMsg("推荐宽和高必须同时填写，或同时留空。", "error"); return; }
+    var w = rawW ? parseInt(rawW, 10) : null;
+    var h = rawH ? parseInt(rawH, 10) : null;
+    var includeParams = !!($("presetIncludeParams") && $("presetIncludeParams").checked);
+    var params = {};
+    if (includeParams) {
+      try { params = collectGenerationParams("gen"); } catch (e) { params = {}; }
+      delete params.seed;
+    }
+    var btn = $("presetSubmitBtn");
+    if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
+    setPresetMsg("正在保存预设…", "pending");
+    apiPost("page/preset-save", {
+      name: name,
+      description: desc,
+      workflow: currentWorkflowName(),
+      positive_prefix: prefix,
+      positive_suffix: suffix,
+      width: (w && h) ? w : null,
+      height: (w && h) ? h : null,
+      params: params,
+      loras: includeParams ? collectLoraSelection() : [],
+    }).then(function (r) {
+      toast((r && r.message) || ("已保存预设：#" + name));
+      closePresetModal();
+      return loadPresets().then(function () {
+        if ($("presetSelect")) { $("presetSelect").value = name; syncPresetButtons(); }
+      });
+    }).catch(function (e) {
+      setPresetMsg("保存失败：" + (e.message || e), "error");
+    }).finally(function () {
+      if (btn) { btn.disabled = false; btn.textContent = "保存预设"; }
+    });
+  }
+
+  function saveCurrentAsPreset() {
+    openPresetModal();
+  }
+
+  function resetPresetDelArm() {
+    presetDelArmed = "";
+    if (presetDelTimer) { window.clearTimeout(presetDelTimer); presetDelTimer = null; }
+    var btn = $("presetDelBtn");
+    if (btn) btn.textContent = "删除预设";
+  }
+
+  function deleteSelectedPreset() {
+    var sel = $("presetSelect");
+    if (!sel || !sel.value) return;
+    var name = sel.value;
+    var btn = $("presetDelBtn");
+    if (presetDelArmed !== name) {
+      presetDelArmed = name;
+      if (btn) btn.textContent = "确认删除 #" + name + "？";
+      if (presetDelTimer) window.clearTimeout(presetDelTimer);
+      presetDelTimer = window.setTimeout(resetPresetDelArm, 4000);
+      return;
+    }
+    resetPresetDelArm();
+    apiPost("page/preset-delete", { name: name }).then(function (r) {
+      toast((r && r.message) || "已删除预设");
+      loadPresets();
+    }).catch(function (e) { toast("删除预设失败：" + (e.message || e)); });
+  }
+  function importPngMetadata(file) {
+    if (!file) return;
+    if (file.size > 32 * 1024 * 1024) { toast("图片不能超过 32MB"); return; }
+    readFileAsDataUrl(file).then(function (dataUrl) { return apiPost("page/parse-png-metadata", { image: dataUrl }); }).then(function (meta) {
+      applyHistoryParamsToTxt2img({ file: file.name || "导入的 PNG", prompt: meta.prompt || "", params: meta.params || {} });
+      if (meta.width && meta.height) {
+        if ($("sizeW")) $("sizeW").value = String(meta.width);
+        if ($("sizeH")) $("sizeH").value = String(meta.height);
+        syncRatio("");
+      }
+      toast("已从 PNG 导入参数（格式：" + (meta.format || "unknown") + "）");
+    }).catch(function (e) { toast("读取 PNG 元数据失败：" + (e.message || e)); });
+  }
+  function freeVramAction() {
+    if (!state.isAdmin || state.freeVramBusy) return;
+    state.freeVramBusy = true;
+    var btn = $("comfyFreeVramBtn");
+    if (btn) { btn.disabled = true; btn.textContent = "释放中…"; }
+    apiPost("page/free-vram", { unload_models: true, free_memory: true }).then(function (r) {
+      toast((r && r.message) || "已释放显存"); loadStatus();
+    }).catch(function (e) { toast("释放显存失败：" + (e.message || e)); }).finally(function () {
+      state.freeVramBusy = false;
+      if (btn) { btn.disabled = false; btn.textContent = "♻ 释放显存"; }
+    });
+  }
+
   function loadAll() {
     // 初始加载：等当前工作流与状态确定后，只发起一次默认参数读取
     Promise.all([loadStatus(), loadWorkflows({ skipDefaults: true })]).then(function () {
@@ -4357,6 +4639,26 @@
   /* ---------- 启动 ---------- */
   function bindEvents() {
     $("refreshBtn").addEventListener("click", loadAll);
+    if ($("comfyFreeVramBtn")) $("comfyFreeVramBtn").addEventListener("click", freeVramAction);
+    if ($("presetSelect")) $("presetSelect").addEventListener("change", function () { resetPresetDelArm(); syncPresetButtons(); });
+    if ($("presetApplyBtn")) $("presetApplyBtn").addEventListener("click", applySelectedPreset);
+    if ($("presetSaveBtn")) $("presetSaveBtn").addEventListener("click", saveCurrentAsPreset);
+    if ($("presetDelBtn")) $("presetDelBtn").addEventListener("click", deleteSelectedPreset);
+    if ($("presetCloseBtn")) $("presetCloseBtn").addEventListener("click", closePresetModal);
+    if ($("presetClearFormBtn")) $("presetClearFormBtn").addEventListener("click", clearPresetModalForm);
+    if ($("presetSubmitBtn")) $("presetSubmitBtn").addEventListener("click", submitPresetModal);
+    if ($("presetModal")) {
+      $("presetModal").addEventListener("click", function (e) {
+        if (e.target === $("presetModal")) closePresetModal();
+      });
+    }
+    if ($("importPngFile")) {
+      $("importPngFile").addEventListener("change", function (e) {
+        var f = e.target.files && e.target.files[0];
+        if (f) importPngMetadata(f);
+        e.target.value = "";
+      });
+    }
     var comfyStartBtn = $("comfyStartBtn");
     if (comfyStartBtn) comfyStartBtn.addEventListener("click", function () { runComfyProcessAction("start"); });
     var comfyStopBtn = $("comfyStopBtn");
@@ -4514,6 +4816,7 @@
     if (typeof document.addEventListener === "function") {
       document.addEventListener("keydown", function (e) {
         if (!e || e.key !== "Escape") return;
+        if ($("presetModal") && !$("presetModal").hidden) { closePresetModal(); return; }
         if ($("wfModal") && !$("wfModal").hidden) {
           closeWfModal();
           return;

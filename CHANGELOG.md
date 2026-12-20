@@ -1,8 +1,36 @@
-# 更新日志（v2.0 → v4.0.3）
+# 更新日志（v2.0 → v4.1.0）
 
-> 本文件保留了旧版 README 中「更新日志」章节的原文（v2.0 → v3.1.7），并自 v3.2.0 起同步记录新版本说明；v4.0.3 为当前发布版本。
+> 本文件保留了旧版 README 中「更新日志」章节的原文（v2.0 → v3.1.7），并自 v3.2.0 起同步记录新版本说明；v4.1.0 为当前发布版本。
 > 每个版本同时在 [GitHub Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases) 发布，那里每个 tag 对应一个版本的更新说明。
-> 旧条目保留了未单独发 Release 的早期版本（v2.9.6、v2.9.3 … v2.0）和更详细的修复背景。
+
+---
+
+## v4.1.0
+
+### Bug 修复与稳定性加固
+
+- **补齐插件 `terminate()` 生命周期与后台任务强引用追踪**：`main.py` 新增 `_bg_tasks` 与 `_spawn_task()`，替换全部 8 处游离 `asyncio.create_task()` 调用；插件卸载/重载时优雅取消未完成任务并关闭共享 HTTP 会话。
+- **消除异步路径同步写盘与裸 `except:`**：`main.py` 全部图片写盘统一改用 `asyncio.to_thread(img_path.write_bytes, ...)`；3 处裸 `except:` 收窄为 `except Exception:`，避免吞掉 `asyncio.CancelledError`。
+- **HTTP 长连接池复用**：`comfyui_api.py` 维护事件循环绑定的共享 `aiohttp.ClientSession`（`_SessionBorrow` 借用模式），降低远程 HTTPS 重复握手开销。
+- **审计日志自动轮转**：`audit/audit.jsonl` 改用异步线程写入，超过 2 MB 时自动原子截断保留最近 2000 条。
+- **WebUI 轮询与下载修复**：`pages/comfyui/app.js` 的 `pollTask()` 改为可追踪取消的 `state.pollTimers`；`URL.revokeObjectURL` 释放延迟延长至 60 秒，避免大 PNG 下载偶发截断。
+
+### 架构模块化与通信升级
+
+- **新增独立模块**：
+  - `comfyui_png_meta.py`：PNG `iTXt`/`tEXt`/`zTXt` 元数据写入与反向解析（支持插件 `comfyui`、ComfyUI 原生 `prompt` 节点图与 A1111 `parameters`）。
+  - `comfyui_presets.py`：风格预设持久化存储（`presets.json`）与 `#预设名` 提示词解析。
+  - `comfyui_ws.py`：ComfyUI `/ws?clientId=...` 实时节点进度与 `b_preview` 预览帧监听（不支持或断连时自动降级回 HTTP `/history` 轮询）。
+  - `comfyui_pool.py`：多后端池 `BackendPool`，按队列负载分流并在主节点离线时故障转移。
+- **新增离线回归测试集**：`tests/test_v410_features.py` 覆盖工作流图分析、PNG 元数据编解码、风格预设 CRUD、`#预设名` 解析、WebSocket 预览帧解码与多后端池选路。
+
+### 新功能
+
+- **实时采样进度与预览图**：WebUI 文生图与图生图页实时显示当前节点、采样步数进度条及 `b_preview` 预览图。
+- **PNG 元数据一键导入**：新增 `POST page/parse-png-metadata`，WebUI 文生图页新增「📥 导入 PNG 参数」，支持读取本插件或 ComfyUI 原生导出的 PNG 自动回填提示词、尺寸与采样参数。
+- **风格预设（Presets）**：新增 `page/presets`、`page/preset-save`、`page/preset-delete` 接口与 WebUI 预设栏（页内弹窗新建/编辑、二次点击确认删除，兼容 iframe 视图并适配深色主题下拉框）；首次启动预置 4 套默认预设（`赛璐璐`、`厚涂插画`、`胶片质感`、`水彩绘本`）；QQ 支持 `/画图 #预设名 <描述>` 与 `/comfy_preset` 指令。
+- **显存释放（`/free`）与多后端池**：新增 `workflow_settings.auto_free_vram_on_switch`、`remote_api.fallback_servers` 配置；新增 `POST page/free-vram`、WebUI 顶栏「♻ 释放显存」按钮及 QQ `/comfy_free` 指令。
+- **批量抽卡（1–4 张）与创作闭环**：WebUI 文生图支持选择 1–4 张批量生成，完成后内联展示卡片并提供「图生图」「反推」「详情」一键流转。
 
 ---
 

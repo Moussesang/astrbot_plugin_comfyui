@@ -41,6 +41,13 @@ except ImportError:  # loaded as a top-level module (tests, scripts)
         _is_sampler_class,
     )
 
+try:
+    from .comfyui_ws import watch_prompt_via_ws
+    from .comfyui_pool import BackendPool, parse_fallback_servers
+except ImportError:
+    from comfyui_ws import watch_prompt_via_ws
+    from comfyui_pool import BackendPool, parse_fallback_servers
+
 
 LORA_MANIFEST_SUFFIX = ".lora.json"
 LORA_CONTEXT_CACHE_SECONDS = 60
@@ -329,6 +336,7 @@ class ComfyUI:
         self.native_img2img_strict = self._coerce_native_img2img_strict(
             wf_conf.get("native_img2img_strict", True)
         )
+        self.auto_free_vram_on_switch = bool(wf_conf.get("auto_free_vram_on_switch", False))
 
         llm_conf = config.get("llm_settings", {}) or {}
         if not isinstance(llm_conf, dict):
@@ -429,6 +437,10 @@ class ComfyUI:
         self._lora_scan_cache_key = None
         self._lora_scan_cache_at = 0.0
         self._latent_class_cache = {}
+        self.fallback_servers = parse_fallback_servers(remote_conf.get("fallback_servers", ""))
+        self._backend_pool = BackendPool(self.url, self.fallback_servers)
+        self._shared_session = None
+        self._shared_session_sig = None
 
         logger.info(
             f"[ComfyUI API] loaded | workflow_dir: {self.workflow_dir} | workflow: {self.wf_filename}"
@@ -515,24 +527,107 @@ class ComfyUI:
             pass
         return text
 
-    def _new_client_session(self, timeout_total=None):
-        kwargs = {}
+    class _SessionBorrow:
+        def __init__(self, owner, timeout_total=None):
+            self._owner = owner
+            self._timeout_total = timeout_total
+            self._session = None
+
+        async def __aenter__(self):
+            self._session = self._owner._get_shared_session()
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def _inject_timeout(self, kwargs):
+            if "timeout" not in kwargs and self._timeout_total:
+                try:
+                    kwargs["timeout"] = aiohttp.ClientTimeout(total=float(self._timeout_total))
+                except Exception:
+                    pass
+            return kwargs
+
+        def get(self, url, **kwargs):
+            return self._session.get(url, **self._inject_timeout(kwargs))
+
+        def post(self, url, **kwargs):
+            return self._session.post(url, **self._inject_timeout(kwargs))
+
+        def request(self, method, url, **kwargs):
+            return self._session.request(method, url, **self._inject_timeout(kwargs))
+
+        def ws_connect(self, url, **kwargs):
+            return self._session.ws_connect(url, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._session, name)
+
+    def _get_shared_session(self):
         try:
-            kwargs["headers"] = self._remote_headers()
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        try:
+            headers = self._remote_headers()
         except Exception:
-            kwargs["headers"] = {}
-        total = timeout_total if timeout_total is not None else getattr(self, "remote_request_timeout", 30)
+            headers = {}
+        verify_ssl = bool(getattr(self, "remote_verify_ssl", True))
+        sig = (id(loop), verify_ssl, tuple(sorted(headers.items())))
+        sess = getattr(self, "_shared_session", None)
+        if sess is not None and not getattr(sess, "closed", False) and getattr(self, "_shared_session_sig", None) == sig:
+            return sess
+        kwargs = {"headers": headers}
         try:
-            if total:
-                kwargs["timeout"] = aiohttp.ClientTimeout(total=float(total))
-        except Exception:
-            pass
-        try:
-            if not getattr(self, "remote_verify_ssl", True):
+            if not verify_ssl:
                 kwargs["connector"] = aiohttp.TCPConnector(ssl=False)
         except Exception:
             pass
-        return aiohttp.ClientSession(**kwargs)
+        sess = aiohttp.ClientSession(**kwargs)
+        self._shared_session = sess
+        self._shared_session_sig = sig
+        return sess
+
+    async def close(self):
+        sess = getattr(self, "_shared_session", None)
+        self._shared_session = None
+        self._shared_session_sig = None
+        if sess is not None and not getattr(sess, "closed", False):
+            try:
+                await sess.close()
+            except Exception as exc:
+                logger.debug(f"[ComfyUI] 关闭共享 HTTP 会话失败: {exc}")
+
+    def _new_client_session(self, timeout_total=None):
+        total = timeout_total if timeout_total is not None else getattr(self, "remote_request_timeout", 30)
+        return self._SessionBorrow(self, timeout_total=total)
+
+    async def _active_url(self, session=None) -> str:
+        pool = getattr(self, "_backend_pool", None)
+        if pool is None or not getattr(pool, "has_fallbacks", False):
+            return self.url
+        try:
+            if session is not None:
+                return await pool.select_best(session)
+            async with self._new_client_session(timeout_total=5) as sess:
+                return await pool.select_best(sess)
+        except Exception:
+            return self.url
+
+    async def free_vram(self, unload_models: bool = True, free_memory: bool = True):
+        payload = {"unload_models": bool(unload_models), "free_memory": bool(free_memory)}
+        try:
+            async with self._new_client_session(timeout_total=15) as session:
+                base_url = await self._active_url(session)
+                async with session.post(f"{base_url}/free", json=payload) as resp:
+                    status = getattr(resp, "status", 0)
+                    await self._drain_response(resp)
+                    if status == 200:
+                        logger.info(f"[ComfyUI] 已请求释放显存 ({base_url}/free)")
+                        return True, "已向 ComfyUI 发送显存释放请求"
+                    return False, f"释放显存失败: HTTP {status}"
+        except Exception as exc:
+            return False, self._record_error(f"释放显存失败: {type(exc).__name__}: {exc}")
 
     @staticmethod
     async def _drain_response(resp):
@@ -3160,21 +3255,19 @@ class ComfyUI:
             logger.debug(f"[ComfyUI] 定向取消失败 {prompt_id}: {exc}")
 
     async def _submit_and_poll(self, session, workflow, *, timeout, cancel_event=None,
-                               output_id=None, fetch_image=True, timeout_name="生成"):
-        """POST /prompt and poll /history for one submission.
-
-        Shared by generate, generate_img2img and generate_tag_reverse.  Returns a
-        dict: {ok, image, error, prompt_id, canceled, entry}.
-        """
+                               output_id=None, fetch_image=True, timeout_name="生成",
+                               progress_callback=None):
+        """POST /prompt and monitor via /ws (with automatic /history fallback)."""
         outcome = {"ok": False, "image": None, "error": None, "prompt_id": None, "canceled": False, "entry": None}
         if cancel_event is not None and cancel_event.is_set():
             outcome["canceled"] = True
             outcome["error"] = self.CANCELED_MESSAGE
             return outcome
-        client_id = str(random.randint(100000, 999999))
+        base_url = await self._active_url(session)
+        client_id = uuid.uuid4().hex
         payload = {"prompt": workflow, "client_id": client_id}
         try:
-            async with session.post(f"{self.url}/prompt", json=payload) as resp:
+            async with session.post(f"{base_url}/prompt", json=payload) as resp:
                 status = getattr(resp, "status", 0)
                 text, data = await self._read_response_body(resp)
         except Exception as exc:
@@ -3207,6 +3300,29 @@ class ComfyUI:
             timeout_val = float(getattr(self, "gen_timeout", 1800) or 1800)
         deadline = time.monotonic() + max(0.0, timeout_val)
         last_error = None
+        ws_done = False
+        try:
+            ws_res = await watch_prompt_via_ws(
+                session, base_url, client_id, prompt_id,
+                deadline=deadline, cancel_event=cancel_event,
+                workflow=workflow, progress_callback=progress_callback,
+            )
+            ws_status = ws_res.get("status")
+            if ws_status == "canceled":
+                await self._safe_abort(session, prompt_id)
+                outcome["canceled"] = True
+                outcome["error"] = self.CANCELED_MESSAGE
+                logger.info(f"[ComfyUI] 任务已取消 prompt_id={prompt_id}")
+                return outcome
+            if ws_status == "error":
+                outcome["error"] = self._record_error(ws_res.get("error") or "工作流执行失败")
+                return outcome
+            if ws_status == "done":
+                ws_done = True
+        except Exception:
+            ws_done = False
+
+        first_poll = True
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 await self._safe_abort(session, prompt_id)
@@ -3214,11 +3330,15 @@ class ComfyUI:
                 outcome["error"] = self.CANCELED_MESSAGE
                 logger.info(f"[ComfyUI] 任务已取消 prompt_id={prompt_id}")
                 return outcome
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline and not (ws_done and first_poll):
                 break
-            await asyncio.sleep(1)
+            if first_poll and ws_done:
+                first_poll = False
+            else:
+                first_poll = False
+                await asyncio.sleep(0.3 if ws_done else 1)
             try:
-                async with session.get(f"{self.url}/history/{quote(prompt_id)}") as h_resp:
+                async with session.get(f"{base_url}/history/{quote(prompt_id)}") as h_resp:
                     if getattr(h_resp, "status", 200) != 200:
                         continue
                     _, h_data = await self._read_response_body(h_resp)
@@ -3260,7 +3380,7 @@ class ComfyUI:
                 sfolder = img_info.get("subfolder", "")
                 itype = img_info.get("type", "output")
                 query = urlencode({"filename": fname, "subfolder": sfolder, "type": itype})
-                img_url = f"{self.url}/view?{query}"
+                img_url = f"{base_url}/view?{query}"
                 try:
                     async with session.get(img_url) as img_res:
                         if getattr(img_res, "status", 0) == 200:
@@ -3311,7 +3431,8 @@ class ComfyUI:
     async def generate_img2img(self, prompt, image_path, denoise=0.55, lora_selections=None,
                                return_metadata=False, workflow_file=None, model_override=None,
                                cancel_event=None, width=None, height=None,
-                               apply_lora_selections=False, generation_params=None):
+                               apply_lora_selections=False, generation_params=None,
+                               progress_callback=None):
         """Generate with an input image; returns (image, error[, metadata]).
 
         LoRA selections / trigger hints / width-height / generation params all
@@ -3401,6 +3522,7 @@ class ComfyUI:
                 outcome = await self._submit_and_poll(
                     session, workflow, timeout=getattr(self, "gen_timeout", 1800),
                     cancel_event=cancel_event, output_id=effective_output_id, fetch_image=True,
+                    progress_callback=progress_callback,
                 )
             if outcome.get("prompt_id"):
                 metadata["prompt_id"] = outcome["prompt_id"]
@@ -3599,7 +3721,7 @@ class ComfyUI:
         async with session_cm as session:
             outcome = await self._submit_and_poll(
                 session, workflow, timeout=getattr(self, "gen_timeout", 1800), cancel_event=cancel_event,
-                output_id=effective_output_id, fetch_image=True,
+                output_id=effective_output_id, fetch_image=True, progress_callback=progress_callback,
             )
         if outcome.get("prompt_id"):
             metadata["prompt_id"] = outcome["prompt_id"]
@@ -3609,7 +3731,7 @@ class ComfyUI:
 
     async def generate(self, prompt, lora_selections=None, img_width=None, img_height=None,
                        apply_lora_selections=False, return_metadata=False, cancel_event=None,
-                       generation_params=None):
+                       generation_params=None, progress_callback=None):
         """Generate an image with the current workflow (txt2img).
 
         generation_params (seed/steps/cfg/sampler_name/scheduler) are validated
@@ -3690,7 +3812,7 @@ class ComfyUI:
         async with session_cm as session:
             outcome = await self._submit_and_poll(
                 session, workflow, timeout=getattr(self, "gen_timeout", 1800), cancel_event=cancel_event,
-                output_id=effective_output_id, fetch_image=True,
+                output_id=effective_output_id, fetch_image=True, progress_callback=progress_callback,
             )
         if outcome.get("prompt_id"):
             metadata["prompt_id"] = outcome["prompt_id"]

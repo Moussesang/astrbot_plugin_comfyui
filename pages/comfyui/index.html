@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ComfyUI 画图</title>
-  <link rel="stylesheet" href="./style.css?v=4.0.3" />
+  <link rel="stylesheet" href="./style.css?v=4.1.0" />
   <style>
     .size-editor { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; }
     .size-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #6b7280); }
@@ -28,6 +28,7 @@
         <span id="comfyProcessBadge" class="badge badge-unknown comfy-process-badge" role="status" aria-live="polite">进程：检测中…</span>
         <button id="comfyStartBtn" class="btn btn-ghost btn-small" type="button" title="正在读取本机 ComfyUI 进程状态" disabled>▶ 启动 ComfyUI</button>
         <button id="comfyStopBtn" class="btn btn-ghost btn-small" type="button" title="正在读取本机 ComfyUI 进程状态" disabled>■ 停止 ComfyUI</button>
+        <button id="comfyFreeVramBtn" class="btn btn-ghost btn-small" type="button" title="向 ComfyUI 发送 /free 卸载模型并释放显存（仅管理员）" hidden>♻ 释放显存</button>
         <button id="refreshBtn" class="btn btn-ghost" type="button" title="刷新">⟳ 刷新</button>
       </div>
     </header>
@@ -93,6 +94,18 @@
               <h2>单次生成</h2>
               <span id="drawMeta" class="hint">LoRA 与权重仅用于本次生成，不写回工作流</span>
             </div>
+            <div class="preset-bar" id="presetBar">
+              <label class="size-field" style="flex:1;min-width:160px;">风格预设
+                <select id="presetSelect"><option value="">选择风格预设…</option></select>
+              </label>
+              <button id="presetApplyBtn" class="btn btn-small btn-ghost" type="button" disabled>应用预设</button>
+              <button id="presetSaveBtn" class="btn btn-small btn-ghost" type="button" hidden>+ 新建 / 编辑预设</button>
+              <button id="presetDelBtn" class="btn btn-small btn-danger" type="button" hidden disabled>删除预设</button>
+              <label class="btn btn-small btn-ghost upload-btn" title="读取 PNG 内的 comfyui / ComfyUI 原生 prompt 元数据并自动回填">
+                <input id="importPngFile" type="file" accept="image/png" hidden />
+                📥 导入 PNG 参数
+              </label>
+            </div>
             <label class="draw-prompt-field">提示词
               <textarea id="drawPrompt" rows="4" maxlength="4000" placeholder="描述本次要生成的画面…"></textarea>
             </label>
@@ -134,11 +147,25 @@
             </section>
 
             <div class="draw-actions">
+              <label class="batch-select-wrap">数量
+                <select id="genBatchCount" aria-label="批量生成张数">
+                  <option value="1" selected>1 张</option>
+                  <option value="2">2 张</option>
+                  <option value="3">3 张</option>
+                  <option value="4">4 张</option>
+                </select>
+              </label>
               <button id="generateBtn" class="btn btn-primary" type="button" disabled>生成图片</button>
               <button id="generateCancel" class="btn btn-danger" type="button" disabled>停止生成</button>
               <button id="resetDrawBtn" class="btn btn-ghost" type="button">清空本次选择</button>
             </div>
+            <div id="genProgressWrap" class="live-progress" hidden>
+              <div class="live-progress-bar"><div id="genProgressFill" class="live-progress-fill" style="width:0%"></div></div>
+              <div id="genProgressText" class="hint"></div>
+              <img id="genProgressPreview" class="live-progress-preview" alt="实时采样预览" hidden />
+            </div>
             <div id="generationResult" class="generation-result hint" aria-live="polite"></div>
+            <div id="batchResultGrid" class="batch-result-grid" hidden></div>
           </section>
 
           <section class="card">
@@ -354,6 +381,11 @@
               <button id="i2iCancel" class="btn btn-danger" type="button" disabled>停止重绘</button>
               <button id="i2iReset" class="btn btn-ghost" type="button">清空本次选择</button>
             </div>
+            <div id="i2iProgressWrap" class="live-progress" hidden>
+              <div class="live-progress-bar"><div id="i2iProgressFill" class="live-progress-fill" style="width:0%"></div></div>
+              <div id="i2iProgressText" class="hint"></div>
+              <img id="i2iProgressPreview" class="live-progress-preview" alt="实时重绘预览" hidden />
+            </div>
             <div id="i2iResult" class="generation-result hint" aria-live="polite"></div>
           </section>
         </div>
@@ -469,6 +501,55 @@
     </div>
   </div>
 
+  
+  <!-- 风格预设弹窗（替代 iframe 中会被拦截的 window.prompt） -->
+  <div id="presetModal" class="modal-mask" hidden>
+    <div class="modal preset-modal" role="dialog" aria-modal="true" aria-labelledby="presetModalTitle">
+      <div class="modal-head">
+        <h3 id="presetModalTitle">新建 / 编辑风格预设</h3>
+        <button id="presetCloseBtn" class="btn btn-ghost btn-small" type="button">✕ 关闭</button>
+      </div>
+      <div class="modal-body">
+        <div id="presetMsg" class="wf-msg hint" role="status" aria-live="polite" hidden></div>
+        <div class="wf-section">
+          <div class="wf-upload-grid">
+            <label class="size-field" style="flex:1;min-width:180px;">预设名称（群聊用 /画图 #预设名 调用）
+              <input id="presetNameInput" type="text" maxlength="40" placeholder="例如：赛璐璐、厚涂插画" autocomplete="off" />
+            </label>
+            <label class="size-field" style="flex:1;min-width:180px;">简短说明（可选）
+              <input id="presetDescInput" type="text" maxlength="200" placeholder="例如：日系平涂与清晰线稿" autocomplete="off" />
+            </label>
+          </div>
+          <label class="size-field wf-json-field">正向前置提示词（应用时拼在画面描述前）
+            <textarea id="presetPrefixInput" rows="3" maxlength="1000" placeholder="例如：cel shading, clean lineart, vibrant colors"></textarea>
+          </label>
+          <label class="size-field wf-json-field">正向后置提示词（可选，应用时拼在画面描述后）
+            <textarea id="presetSuffixInput" rows="2" maxlength="1000" placeholder="例如：sharp focus, cinematic lighting"></textarea>
+          </label>
+          <div class="wf-upload-grid" style="margin-top:10px;">
+            <label class="size-field">推荐宽（可选）
+              <input id="presetWInput" type="number" min="64" max="4096" step="8" placeholder="留空不改尺寸" />
+            </label>
+            <label class="size-field">推荐高（可选）
+              <input id="presetHInput" type="number" min="64" max="4096" step="8" placeholder="留空不改尺寸" />
+            </label>
+          </div>
+          <div class="wf-upload-actions">
+            <label class="toggle-field">
+              <input id="presetIncludeParams" type="checkbox" checked />
+              <span>同时附带当前采样参数（步数 / CFG / 采样器 / 调度器）与 LoRA</span>
+            </label>
+            <div class="wf-btn-row">
+              <button id="presetClearFormBtn" class="btn btn-small btn-ghost" type="button">清空表单</button>
+              <button id="presetSubmitBtn" class="btn btn-small btn-primary" type="button">保存预设</button>
+            </div>
+          </div>
+          <p class="hint">同名预设会自动覆盖更新；保存后可在下拉框一键应用，或在 QQ 群聊中使用 <code>/画图 #预设名 画面描述</code>。</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 工作流管理弹窗 -->
   <div id="wfModal" class="modal-mask" hidden>
     <div class="modal wf-modal" role="dialog" aria-modal="true" aria-labelledby="wfModalTitle">
@@ -544,6 +625,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./app.js?v=4.0.3"></script>
+  <script src="./app.js?v=4.1.0"></script>
 </body>
 </html>
