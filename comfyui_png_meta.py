@@ -14,6 +14,25 @@ except ImportError:
     from comfyui_graph import WorkflowGraphAnalyzer, is_link
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_MAX_DECOMPRESSED_TEXT_BYTES = 2 * 1024 * 1024
+_SENSITIVE_META_KEYS = frozenset({"api_key", "token", "authorization", "password", "secret"})
+
+
+def _redact_meta(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {k: _redact_meta(v) for k, v in value.items() if str(k).lower() not in _SENSITIVE_META_KEYS}
+    if isinstance(value, list):
+        return [_redact_meta(v) for v in value]
+    return value
+
+
+def _safe_zlib_decompress(raw: bytes, max_bytes: int = _MAX_DECOMPRESSED_TEXT_BYTES) -> bytes:
+    decomp = zlib.decompressobj()
+    out = decomp.decompress(raw, max_bytes + 1)
+    if len(out) > max_bytes or not decomp.eof:
+        raise ValueError("压缩元数据块超过大小上限")
+    return out
+
 
 
 def make_png_chunk(payload: bytes) -> bytes:
@@ -33,9 +52,7 @@ def embed_png_metadata(png_bytes: bytes, metadata: dict, *, strict: bool = False
         if strict:
             raise ValueError("不是有效的 PNG 图片")
         return data
-    meta = dict(metadata or {})
-    meta.pop("api_key", None)
-    meta.pop("token", None)
+    meta = _redact_meta(dict(metadata or {}))
     chunk = make_itxt_chunk("comfyui", json.dumps(meta, ensure_ascii=False, separators=(",", ":")))
     out = bytearray(data[:8])
     pos = 8
@@ -92,7 +109,7 @@ def read_png_text_chunks(png_bytes: bytes) -> dict[str, str]:
             sep = payload.find(b"\x00")
             if sep > 0 and sep + 2 <= len(payload) and payload[sep + 1] == 0:
                 try:
-                    chunks[payload[:sep].decode("latin-1", errors="ignore")] = zlib.decompress(payload[sep + 2:]).decode("utf-8", errors="replace")
+                    chunks[payload[:sep].decode("latin-1", errors="ignore")] = _safe_zlib_decompress(payload[sep + 2:]).decode("utf-8", errors="replace")
                 except Exception:
                     pass
         elif chunk_type == b"iTXt":
@@ -109,7 +126,7 @@ def read_png_text_chunks(png_bytes: bytes) -> dict[str, str]:
                         text_bytes = rest[n2 + 1:]
                         if comp_flag == 1 and comp_method == 0:
                             try:
-                                text_bytes = zlib.decompress(text_bytes)
+                                text_bytes = _safe_zlib_decompress(text_bytes)
                             except Exception:
                                 continue
                         chunks[key] = text_bytes.decode("utf-8", errors="replace")
@@ -148,6 +165,12 @@ def _parse_comfyui_prompt_graph(prompt_graph: dict) -> dict[str, Any]:
                 target_k = "seed" if k == "noise_seed" else k
                 if target_k not in params:
                     params[target_k] = val
+        if "seed" not in params and is_link(s_ins.get("noise")):
+            rn = prompt_graph.get(str(s_ins["noise"][0]))
+            if isinstance(rn, dict) and str(rn.get("class_type") or "") == "RandomNoise":
+                ns = (rn.get("inputs") or {}).get("noise_seed")
+                if ns is not None and not is_link(ns):
+                    params["seed"] = ns
     width = height = None
     for lid in graph.get("base_latent_ids") or []:
         lnode = prompt_graph.get(str(lid)) or {}
@@ -204,12 +227,37 @@ def parse_png_metadata(png_bytes: bytes) -> dict[str, Any]:
         except Exception:
             pass
     if "parameters" in chunks and chunks["parameters"].strip():
+        import re as _re
         raw_text = chunks["parameters"].strip()
-        pos_part, neg_part = raw_text, ""
+        pos_part, neg_part, tail = raw_text, "", ""
         if "\nNegative prompt:" in raw_text:
             pos_part, rest = raw_text.split("\nNegative prompt:", 1)
-            neg_part = rest.split("\nSteps:", 1)[0].strip()
+            if "\nSteps:" in rest:
+                neg_part, tail_rest = rest.split("\nSteps:", 1)
+                tail = "Steps:" + tail_rest
+            else:
+                neg_part = rest
+            neg_part = neg_part.strip()
         elif "\nSteps:" in raw_text:
-            pos_part = raw_text.split("\nSteps:", 1)[0]
-        return {"found": True, "format": "a1111", "prompt": pos_part.strip(), "negative_prompt": neg_part, "workflow": "", "width": None, "height": None, "params": {}, "models": [], "loras": []}
+            pos_part, tail_rest = raw_text.split("\nSteps:", 1)
+            tail = "Steps:" + tail_rest
+        a_params: dict[str, Any] = {}
+        width = height = None
+        if tail:
+            m = _re.search(r"Steps:\s*(\d+)", tail)
+            if m:
+                a_params["steps"] = int(m.group(1))
+            m = _re.search(r"Sampler:\s*([^,]+)", tail)
+            if m:
+                a_params["sampler_name"] = m.group(1).strip()
+            m = _re.search(r"CFG scale:\s*([0-9.]+)", tail)
+            if m:
+                a_params["cfg"] = float(m.group(1))
+            m = _re.search(r"Seed:\s*(\d+)", tail)
+            if m:
+                a_params["seed"] = int(m.group(1))
+            m = _re.search(r"Size:\s*(\d+)x(\d+)", tail)
+            if m:
+                width, height = int(m.group(1)), int(m.group(2))
+        return {"found": True, "format": "a1111", "prompt": pos_part.strip(), "negative_prompt": neg_part, "workflow": "", "width": width, "height": height, "params": a_params, "models": [], "loras": []}
     return {"found": False, "format": "none", "prompt": "", "negative_prompt": "", "workflow": "", "width": None, "height": None, "params": {}, "models": [], "loras": []}

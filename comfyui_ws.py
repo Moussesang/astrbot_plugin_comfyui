@@ -108,12 +108,21 @@ async def watch_prompt_via_ws(
                     if ev == "executing":
                         node = data.get("node")
                         if node is None:
+                            if ev_pid is None or str(ev_pid) != str(prompt_id):
+                                continue
                             return {"status": "done", "error": ""}
                         nid = str(node)
                         state.update({"node_id": nid, "node_title": node_titles.get(nid, nid), "step": 0, "max_steps": 0, "percent": 0})
                         _emit()
                     elif ev == "progress":
-                        val, mx = int(data.get("value") or 0), int(data.get("max") or 0)
+                        try:
+                            val = int(data.get("value") or 0)
+                        except (TypeError, ValueError):
+                            val = 0
+                        try:
+                            mx = int(data.get("max") or 0)
+                        except (TypeError, ValueError):
+                            mx = 0
                         nid = str(data.get("node") or state["node_id"] or "")
                         state["node_id"] = nid
                         if nid:
@@ -122,12 +131,16 @@ async def watch_prompt_via_ws(
                         state["percent"] = int(round((val / mx) * 100)) if mx > 0 else 0
                         _emit()
                     elif ev == "execution_error":
+                        if ev_pid is not None and str(ev_pid) != str(prompt_id):
+                            continue
                         exc_msg = str(data.get("exception_message") or data.get("exception_type") or "工作流执行失败")
                         node_type = str(data.get("node_type") or "")
                         node_id = str(data.get("node_id") or "")
                         prefix = f"节点 {node_id}({node_type}) " if node_id else ""
                         return {"status": "error", "error": f"工作流执行失败: {prefix}{exc_msg}"[:400]}
                     elif ev == "execution_interrupted":
+                        if ev_pid is not None and str(ev_pid) != str(prompt_id):
+                            continue
                         return {"status": "canceled", "error": ""}
     except Exception:
         return {"status": "fallback", "error": ""}

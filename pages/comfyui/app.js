@@ -85,6 +85,7 @@
     comfyProcessSeq: 0,
     pollTimers: {},
     presets: [],
+    activePresetNeg: "",
     freeVramBusy: false,
   };
 
@@ -180,6 +181,9 @@
     if ($("comfyFreeVramBtn")) $("comfyFreeVramBtn").hidden = !state.isAdmin;
     if ($("presetSaveBtn")) $("presetSaveBtn").hidden = !state.isAdmin;
     if ($("presetDelBtn")) $("presetDelBtn").hidden = !state.isAdmin;
+    if ($("presetImportWrap")) $("presetImportWrap").hidden = !state.isAdmin;
+    if ($("presetResetBtn")) $("presetResetBtn").hidden = !state.isAdmin;
+    if ($("presetRoleHint")) $("presetRoleHint").hidden = state.isAdmin;
     if (!state.isAdmin && $("queueAll")) $("queueAll").checked = false;
     renderMonitor(st);
     syncStrictModeFromStatus(st, hasStatus);
@@ -1923,6 +1927,7 @@
     var batchSel = $("genBatchCount");
     var batchCount = batchSel ? Math.max(1, Math.min(4, parseInt(batchSel.value, 10) || 1)) : 1;
     var payload = { prompt: prompt, loras: loras, params: params, batch_count: batchCount };
+    if (state.activePresetNeg) payload.negative_extra = state.activePresetNeg;
     if ($("batchResultGrid")) { $("batchResultGrid").hidden = true; $("batchResultGrid").textContent = ""; }
     var preBody = buildTxt2imgPreflight(prompt, loras, params);
     var btn = $("generateBtn");
@@ -1973,6 +1978,7 @@
 
   function resetDrawSelection() {
     $("drawPrompt").value = "";
+    state.activePresetNeg = "";
     document.querySelectorAll("#loraControls .lora-row").forEach(function (row) {
       var item = state.loras[Number(row.dataset.loraIndex)] || {};
       row.querySelector(".lora-enabled").checked = !!item.default_active;
@@ -4364,7 +4370,6 @@
       toast(message.split("\n")[0].slice(0, 90));
       renderComfyProcess();
       loadComfyProcess();
-    loadPresets();
       loadStatus();
       return data;
     }).catch(function (e) {
@@ -4404,7 +4409,7 @@
   function loadPresets() {
     var sel = $("presetSelect");
     if (!sel) return Promise.resolve([]);
-    return apiGet("page/presets").then(function (data) {
+    return apiGet("page/presets", { mode: "txt2img" }).then(function (data) {
       state.presets = (data && Array.isArray(data.items)) ? data.items : [];
       var keep = sel.value;
       sel.textContent = "";
@@ -4452,7 +4457,16 @@
       if (p.sampler_name && $("genSampler") && !$("genSampler").disabled) setParamSelectValue($("genSampler"), p.sampler_name);
       if (p.scheduler && $("genScheduler") && !$("genScheduler").disabled) setParamSelectValue($("genScheduler"), p.scheduler);
     }
-    toast("已应用风格预设：#" + preset.name);
+    if (preset.denoise != null && $("i2iDenoise")) {
+      var dv = Number(preset.denoise);
+      if (Number.isFinite(dv)) $("i2iDenoise").value = String(dv <= 1 ? Math.round(dv * 100) : Math.round(dv));
+    }
+    state.activePresetNeg = String(preset.negative_extra || "").trim();
+    var notes = [];
+    if (preset.workflow && preset.workflow !== currentWorkflowName()) notes.push("预设绑定工作流：" + preset.workflow);
+    if (preset.negative_extra) notes.push("含额外负面词");
+    if (Array.isArray(preset.loras) && preset.loras.length) notes.push("含 " + preset.loras.length + " 个 LoRA 记录");
+    toast("已应用风格预设：#" + preset.name + (notes.length ? "（" + notes.join(" · ") + "）" : ""));
   }
   var presetDelArmed = "";
   var presetDelTimer = null;
@@ -4479,17 +4493,28 @@
       $("presetDescInput").value = existing.description || "";
       $("presetPrefixInput").value = existing.positive_prefix || "";
       $("presetSuffixInput").value = existing.positive_suffix || "";
+      if ($("presetNegInput")) $("presetNegInput").value = existing.negative_extra || "";
+      if ($("presetModeSelect")) $("presetModeSelect").value = existing.mode || "all";
+      if ($("presetDenoiseInput")) {
+        var ed = existing.denoise;
+        $("presetDenoiseInput").value = (ed != null && ed !== "") ? String(Number(ed) <= 1 ? Math.round(Number(ed) * 100) : Math.round(Number(ed))) : "";
+      }
       $("presetWInput").value = existing.width ? String(existing.width) : "";
       $("presetHInput").value = existing.height ? String(existing.height) : "";
+      if ($("presetIncludeParams")) $("presetIncludeParams").checked = false;
     } else {
       $("presetNameInput").value = "";
       $("presetDescInput").value = "";
       $("presetPrefixInput").value = ($("drawPrompt") && $("drawPrompt").value || "").trim();
       $("presetSuffixInput").value = "";
+      if ($("presetNegInput")) $("presetNegInput").value = "";
+      if ($("presetModeSelect")) $("presetModeSelect").value = "all";
+      if ($("presetDenoiseInput")) $("presetDenoiseInput").value = "";
       var curW = parseInt(($("sizeW") && $("sizeW").value) || "", 10) || "";
       var curH = parseInt(($("sizeH") && $("sizeH").value) || "", 10) || "";
       $("presetWInput").value = (curW && curH) ? String(curW) : "";
       $("presetHInput").value = (curW && curH) ? String(curH) : "";
+      if ($("presetIncludeParams")) $("presetIncludeParams").checked = true;
     }
     modal.hidden = false;
     try { $("presetNameInput").focus(); } catch (e) {}
@@ -4501,9 +4526,10 @@
   }
 
   function clearPresetModalForm() {
-    ["presetNameInput", "presetDescInput", "presetPrefixInput", "presetSuffixInput", "presetWInput", "presetHInput"].forEach(function (id) {
+    ["presetNameInput", "presetDescInput", "presetPrefixInput", "presetSuffixInput", "presetNegInput", "presetDenoiseInput", "presetWInput", "presetHInput"].forEach(function (id) {
       if ($(id)) $(id).value = "";
     });
+    if ($("presetModeSelect")) $("presetModeSelect").value = "all";
     setPresetMsg("", "");
     try { $("presetNameInput").focus(); } catch (e) {}
   }
@@ -4515,31 +4541,43 @@
     var desc = String(($("presetDescInput") && $("presetDescInput").value) || "").trim();
     var prefix = String(($("presetPrefixInput") && $("presetPrefixInput").value) || "").trim();
     var suffix = String(($("presetSuffixInput") && $("presetSuffixInput").value) || "").trim();
+    var negExtra = String(($("presetNegInput") && $("presetNegInput").value) || "").trim();
+    var mode = String(($("presetModeSelect") && $("presetModeSelect").value) || "all").trim();
+    var rawDenoise = String(($("presetDenoiseInput") && $("presetDenoiseInput").value) || "").trim();
+    var denoiseVal = rawDenoise === "" ? null : Number(rawDenoise);
+    if (denoiseVal !== null && (!Number.isFinite(denoiseVal) || denoiseVal < 0 || denoiseVal > 100)) {
+      setPresetMsg("推荐重绘力度必须在 0..100 之间，或留空。", "error"); return;
+    }
+    var denoiseRatio = denoiseVal === null ? null : Math.round((denoiseVal / 100) * 10000) / 10000;
     var rawW = String(($("presetWInput") && $("presetWInput").value) || "").trim();
     var rawH = String(($("presetHInput") && $("presetHInput").value) || "").trim();
     if (!!rawW !== !!rawH) { setPresetMsg("推荐宽和高必须同时填写，或同时留空。", "error"); return; }
     var w = rawW ? parseInt(rawW, 10) : null;
     var h = rawH ? parseInt(rawH, 10) : null;
     var includeParams = !!($("presetIncludeParams") && $("presetIncludeParams").checked);
-    var params = {};
+    var savePayload = {
+      name: name,
+      description: desc,
+      mode: mode,
+      denoise: denoiseRatio,
+      positive_prefix: prefix,
+      positive_suffix: suffix,
+      negative_extra: negExtra,
+      width: (w && h) ? w : null,
+      height: (w && h) ? h : null,
+    };
     if (includeParams) {
+      var params = {};
       try { params = collectGenerationParams("gen"); } catch (e) { params = {}; }
       delete params.seed;
+      savePayload.workflow = currentWorkflowName();
+      savePayload.params = params;
+      savePayload.loras = collectLoraSelection();
     }
     var btn = $("presetSubmitBtn");
     if (btn) { btn.disabled = true; btn.textContent = "保存中…"; }
     setPresetMsg("正在保存预设…", "pending");
-    apiPost("page/preset-save", {
-      name: name,
-      description: desc,
-      workflow: currentWorkflowName(),
-      positive_prefix: prefix,
-      positive_suffix: suffix,
-      width: (w && h) ? w : null,
-      height: (w && h) ? h : null,
-      params: params,
-      loras: includeParams ? collectLoraSelection() : [],
-    }).then(function (r) {
+    apiPost("page/preset-save", savePayload).then(function (r) {
       toast((r && r.message) || ("已保存预设：#" + name));
       closePresetModal();
       return loadPresets().then(function () {
@@ -4581,6 +4619,40 @@
       loadPresets();
     }).catch(function (e) { toast("删除预设失败：" + (e.message || e)); });
   }
+  function exportPresetsJson() {
+    apiGet("page/preset-export").then(function (data) {
+      var items = (data && Array.isArray(data.items)) ? data.items : state.presets;
+      var payload = JSON.stringify({ version: "4.1.1", items: items }, null, 2);
+      var blob = new Blob([payload], { type: "application/json;charset=utf-8" });
+      var url = URL.createObjectURL(blob);
+      var a = document.createElement("a"); a.href = url; a.download = "comfyui_presets_v4.1.1.json";
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      window.setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
+      toast("已导出 " + items.length + " 个风格预设");
+    }).catch(function (e) { toast("导出预设失败：" + (e.message || e)); });
+  }
+  function importPresetsJson(file) {
+    if (!state.isAdmin) { toast("仅管理员可导入风格预设"); return; }
+    if (!file) return;
+    var reader = new FileReader();
+    reader.onload = function () {
+      var parsed;
+      try { parsed = JSON.parse(String(reader.result || "")); }
+      catch (e) { toast("预设 JSON 解析失败：" + (e.message || e)); return; }
+      var items = Array.isArray(parsed) ? parsed : (parsed && Array.isArray(parsed.items) ? parsed.items : null);
+      if (!items) { toast("预设 JSON 格式无效：需要数组或包含 items 的对象"); return; }
+      apiPost("page/preset-import", { items: items, overwrite: true }).then(function (r) {
+        toast((r && r.message) || "导入完成"); loadPresets();
+      }).catch(function (e) { toast("导入预设失败：" + (e.message || e)); });
+    };
+    reader.readAsText(file, "utf-8");
+  }
+  function resetPresetsToDefault() {
+    if (!state.isAdmin) { toast("仅管理员可恢复默认预设"); return; }
+    apiPost("page/preset-reset", {}).then(function (r) {
+      toast((r && r.message) || "已恢复默认风格预设"); loadPresets();
+    }).catch(function (e) { toast("恢复默认预设失败：" + (e.message || e)); });
+  }
   function importPngMetadata(file) {
     if (!file) return;
     if (file.size > 32 * 1024 * 1024) { toast("图片不能超过 32MB"); return; }
@@ -4615,6 +4687,7 @@
     loadSize();
     loadModels();
     loadLoras();
+    loadPresets();
     loadHistory().catch(function () {});
     loadTagReverseInfo();
     loadComfyProcess();
@@ -4647,6 +4720,14 @@
     if ($("presetCloseBtn")) $("presetCloseBtn").addEventListener("click", closePresetModal);
     if ($("presetClearFormBtn")) $("presetClearFormBtn").addEventListener("click", clearPresetModalForm);
     if ($("presetSubmitBtn")) $("presetSubmitBtn").addEventListener("click", submitPresetModal);
+    if ($("presetExportBtn")) $("presetExportBtn").addEventListener("click", exportPresetsJson);
+    if ($("presetResetBtn")) $("presetResetBtn").addEventListener("click", resetPresetsToDefault);
+    if ($("presetImportFile")) {
+      $("presetImportFile").addEventListener("change", function (e) {
+        var f = e.target.files && e.target.files[0];
+        if (f) importPresetsJson(f); e.target.value = "";
+      });
+    }
     if ($("presetModal")) {
       $("presetModal").addEventListener("click", function (e) {
         if (e.target === $("presetModal")) closePresetModal();

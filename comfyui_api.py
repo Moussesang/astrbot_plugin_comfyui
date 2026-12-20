@@ -270,12 +270,7 @@ class ComfyUI:
         """
         self._config = config
         self.server_address = _normalize_server_address(config.get("server_address", "127.0.0.1:8188"))
-        if self.server_address.startswith("http"):
-            self.url = self.server_address
-        elif "." in self.server_address and ":" not in self.server_address:
-            self.url = f"https://{self.server_address}"
-        else:
-            self.url = f"http://{self.server_address}"
+        self.url = self.server_address
 
         sub_conf = config.get("sub_config", {}) or {}
         self.steps = sub_conf.get("steps", 20)
@@ -847,8 +842,9 @@ class ComfyUI:
                 loader["options"] = []
             return {"workflow": self._workflow_label(workflow_file), "loaders": raw_loaders}
         async with session_cm as session:
+            base_url = await self._active_url(session)
             for loader in raw_loaders:
-                url = f"{self.url}/object_info/{quote(str(loader['class_type']))}"
+                url = f"{base_url}/object_info/{quote(str(loader['class_type']))}"
                 try:
                     async with session.get(url) as response:
                         if getattr(response, "status", 0) != 200:
@@ -2322,7 +2318,8 @@ class ComfyUI:
         return {"width": None, "height": None}
 
     def _inject_params_ex(self, workflow, prompt, lora_selections=None, write_prompt=True,
-                          apply_lora_selections=False, workflow_file=None, generation_params=None):
+                          apply_lora_selections=False, workflow_file=None, generation_params=None,
+                          negative_extra=None):
         """Inject prompt/LoRA/steps-override/seeds/params and return
         (input_id, neg_id, output_id, info, applied_loras)."""
         params = normalize_generation_params(generation_params)
@@ -2367,19 +2364,24 @@ class ComfyUI:
                 raise ValueError(
                     f"工作流 {self._workflow_label(workflow_file)} 的输入节点 {self.input_id} 没有可写入的文本输入"
                 )
-            if self.neg_node_id and self.neg_prompt and str(self.neg_node_id) != str(self.input_id):
+            neg_parts = []
+            if str(self.neg_prompt or "").strip():
+                neg_parts.append(str(self.neg_prompt).strip())
+            if str(negative_extra or "").strip():
+                neg_parts.append(str(negative_extra).strip())
+            combined_neg = ", ".join(neg_parts)
+            if self.neg_node_id and combined_neg and str(self.neg_node_id) != str(self.input_id):
                 neg_node = workflow.get(self.neg_node_id)
                 if isinstance(neg_node, dict):
                     n_inputs = neg_node.get("inputs")
                     if isinstance(n_inputs, dict):
                         for n_key in ("text", "string", "negative", "text_negative", "prompt"):
-                            if n_key in n_inputs:
+                            if n_key in n_inputs and not is_link(n_inputs.get(n_key)):
                                 existing_neg = str(n_inputs.get(n_key, "")).strip()
-                                config_neg = str(self.neg_prompt).strip()
-                                if existing_neg and config_neg:
-                                    n_inputs[n_key] = f"{existing_neg}, {config_neg}"
-                                elif config_neg:
-                                    n_inputs[n_key] = config_neg
+                                if existing_neg:
+                                    n_inputs[n_key] = f"{existing_neg}, {combined_neg}"
+                                else:
+                                    n_inputs[n_key] = combined_neg
                                 break
 
         applied_loras = []
@@ -2939,10 +2941,11 @@ class ComfyUI:
         name = f"comfybot_{digest}{suffix}"
         try:
             async with self._new_client_session() as session:
+                base_url = await self._active_url(session)
                 form = aiohttp.FormData()
                 form.add_field("image", data, filename=name, content_type="application/octet-stream")
                 form.add_field("overwrite", "true")
-                async with session.post(f"{self.url}/upload/image", data=form) as resp:
+                async with session.post(f"{base_url}/upload/image", data=form) as resp:
                     if getattr(resp, "status", 0) != 200:
                         return None, f"上传图片失败: HTTP {getattr(resp, 'status', '?')}"
                     _, res = await self._read_response_body(resp)
@@ -3007,7 +3010,8 @@ class ComfyUI:
         if cached is not None:
             return cached
         try:
-            async with session.get(f"{self.url}/object_info/{quote(str(class_type))}") as resp:
+            base_url = await self._active_url(session)
+            async with session.get(f"{base_url}/object_info/{quote(str(class_type))}") as resp:
                 if getattr(resp, "status", 0) != 200:
                     self._latent_class_cache[class_type] = False
                     return False
@@ -3731,7 +3735,7 @@ class ComfyUI:
 
     async def generate(self, prompt, lora_selections=None, img_width=None, img_height=None,
                        apply_lora_selections=False, return_metadata=False, cancel_event=None,
-                       generation_params=None, progress_callback=None):
+                       generation_params=None, progress_callback=None, negative_extra=None):
         """Generate an image with the current workflow (txt2img).
 
         generation_params (seed/steps/cfg/sampler_name/scheduler) are validated
@@ -3790,6 +3794,7 @@ class ComfyUI:
             _, _, effective_output_id, pinfo, applied_loras = self._inject_params_ex(
                 workflow, prompt_text, resolved_loras, write_prompt=True,
                 apply_lora_selections=bool(apply_lora_selections), generation_params=params,
+                negative_extra=negative_extra,
             )
             updated = self._apply_size_override(workflow, img_width, img_height)
         except ValueError as exc:
@@ -4055,7 +4060,8 @@ class ComfyUI:
         }
 
     async def _read_queue_from_session(self, session):
-        async with session.get(f"{self.url}/queue") as resp:
+        base_url = await self._active_url(session)
+        async with session.get(f"{base_url}/queue") as resp:
             if getattr(resp, "status", 0) != 200:
                 return None, f"读取队列失败: HTTP {getattr(resp, 'status', '?')}"
             _, data = await self._read_response_body(resp)
@@ -4115,8 +4121,9 @@ class ComfyUI:
         stats_error = ""
         try:
             async with self._new_client_session(timeout_total=timeout) as session:
+                base_url = await self._active_url(session)
                 try:
-                    async with session.get(f"{self.url}/system_stats") as resp:
+                    async with session.get(f"{base_url}/system_stats") as resp:
                         status = getattr(resp, "status", 0)
                         if status == 200:
                             _, data = await self._read_response_body(resp)
@@ -4172,6 +4179,7 @@ class ComfyUI:
 
     async def _cancel_prompt_with_session(self, session, pid):
         try:
+            base_url = await self._active_url(session)
             info, err = await self._read_queue_from_session(session)
             if err:
                 self._record_error(err)
@@ -4180,7 +4188,7 @@ class ComfyUI:
             pending_ids = info.get("pending_ids") or []
             # history check: already finished -> no-op
             try:
-                async with session.get(f"{self.url}/history/{quote(pid)}") as h_resp:
+                async with session.get(f"{base_url}/history/{quote(pid)}") as h_resp:
                     if getattr(h_resp, "status", 200) == 200:
                         _, h_data = await self._read_response_body(h_resp)
                         if isinstance(h_data, dict) and pid in h_data:
@@ -4192,11 +4200,11 @@ class ComfyUI:
             except Exception:
                 pass
             if pid in running_ids:
-                async with session.post(f"{self.url}/interrupt", json={"prompt_id": pid}) as resp:
+                async with session.post(f"{base_url}/interrupt", json={"prompt_id": pid}) as resp:
                     await self._drain_response(resp)
                     return getattr(resp, "status", 0) == 200
             if pid in pending_ids:
-                async with session.post(f"{self.url}/queue", json={"delete": [pid]}) as resp:
+                async with session.post(f"{base_url}/queue", json={"delete": [pid]}) as resp:
                     await self._drain_response(resp)
                     return getattr(resp, "status", 0) == 200
             return False
@@ -4238,9 +4246,10 @@ class ComfyUI:
         timeout = min(getattr(self, "remote_request_timeout", 30), 5)
         try:
             async with self._new_client_session(timeout_total=timeout) as session:
+                base_url = await self._active_url(session)
                 for cls in ("KSampler", "KSamplerAdvanced"):
                     try:
-                        async with session.get(f"{self.url}/object_info/{cls}") as resp:
+                        async with session.get(f"{base_url}/object_info/{cls}") as resp:
                             if getattr(resp, "status", 0) != 200:
                                 continue
                             _, data = await self._read_response_body(resp)
@@ -4507,8 +4516,9 @@ class ComfyUI:
         timeout = min(getattr(self, "remote_request_timeout", 30), 5)
         try:
             async with self._new_client_session(timeout_total=timeout) as session:
+                base_url = await self._active_url(session)
                 try:
-                    async with session.get(f"{self.url}/system_stats") as resp:
+                    async with session.get(f"{base_url}/system_stats") as resp:
                         if getattr(resp, "status", 0) == 200:
                             server_online = True
                             await self._drain_response(resp)
@@ -4521,7 +4531,7 @@ class ComfyUI:
                 else:
                     all_classes = None
                     try:
-                        async with session.get(f"{self.url}/object_info") as resp:
+                        async with session.get(f"{base_url}/object_info") as resp:
                             if getattr(resp, "status", 0) == 200:
                                 _, data = await self._read_response_body(resp)
                                 if isinstance(data, dict):
@@ -4543,7 +4553,7 @@ class ComfyUI:
                             input_key, _mtype = spec
                             class_type = str(node.get("class_type") or "")
                             try:
-                                async with session.get(f"{self.url}/object_info/{quote(class_type)}") as resp:
+                                async with session.get(f"{base_url}/object_info/{quote(class_type)}") as resp:
                                     if getattr(resp, "status", 0) != 200:
                                         warnings.append(f"无法核验模型是否存在：{m.get('name')}")
                                         continue

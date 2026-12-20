@@ -13,7 +13,7 @@ def normalize_backend_url(address: str) -> str:
     if not raw:
         return ""
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw):
-        raw = f"https://{raw}" if ("." in raw and ":" not in raw) else f"http://{raw}"
+        raw = f"http://{raw}"
     return raw.rstrip("/")
 
 

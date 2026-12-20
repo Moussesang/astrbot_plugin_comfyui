@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 图片反推 tag · 让 LLM 当你的分镜导演**
 
-`v4.1.0` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v4.1.1` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -35,7 +35,7 @@
 
 ## 一、设计取舍
 
-**v4.0.3 在 v4.0.2 的严格原生图生图与 WebUI 生成工作台基础上，新增 WebUI 右上角 ComfyUI 启停按钮并接入与 QQ 指令共用的进程管理器；参数覆写仍只作用于能确认的图节点。**
+**v4.1.1 在 v4.0.3/v4.1.0 基础上补齐风格预设全链路闭环（防字段丢失、统一参数/LoRA/额外负面词应用、适用模式筛选与导入/导出/恢复默认）；参数覆写仍只作用于能确认的图节点。**
 
 文生图 / 图生图面板可调整基础采样器的 seed、steps、CFG、sampler、scheduler，以及基础潜空间的宽高，并从当前工作流列出 LoRA 与模型候选。多阶段工作流中的高清修复等后续采样阶段保持原有参数，不会被改成同一组值；原生图生图的 `KSamplerAdvanced` 通过 `add_noise` / `start_at_step` 表达重绘，而不是写入并不存在的 `denoise` 输入。识别不到可安全覆写的节点时，面板会隐藏该能力或由后端拒绝，避免写坏工作流。除标准 `KSampler` / `KSamplerAdvanced` 外，类名包含 `KSampler` 且带 `latent_image` 输入的自定义包装节点（如 `XB_KSampler`）会按连接结构识别为采样器，参与提示词、参数、尺寸与图生图处理；无法确认结构的其他自定义节点仍保持原样。
 
@@ -553,7 +553,7 @@ data/plugin_data/astrbot_plugin_comfyui/
 └── logs/                           # ComfyUI 启动日志与进程状态；启动时清理过旧日志
 ```
 
-后台配置由 AstrBot 管理，升级插件代码不会丢。**升级到 v4.0.3 前先备份插件目录与 `plugin_data/astrbot_plugin_comfyui`**，替换代码后在 WebUI 重载插件。本次 v4.0.3 没有新增配置项；从更早版本升级时，请按需检查 `control.webui_admin_users`（Dashboard 用户名）、`remote_api`、`workflow_settings.max_backups`、`workflow_settings.native_img2img_strict`、`comfyui_process.log_retention_days` 等配置。历史 `history.jsonl` 的旧记录缺少新字段时按缺省处理；步骤 / LoRA sidecar 以当前工作流文件名匹配，重命名工作流请使用 WebUI 的管理功能以同步搬移附属文件。
+后台配置由 AstrBot 管理，升级插件代码不会丢。**升级到 v4.1.1 前先备份插件目录与 `plugin_data/astrbot_plugin_comfyui`**，替换代码后在 WebUI 重载插件。本次 v4.1.1 没有新增必填配置项；从更早版本升级时，请按需检查 `control.webui_admin_users`（Dashboard 用户名）、`remote_api`、`workflow_settings.max_backups`、`workflow_settings.native_img2img_strict`、`comfyui_process.log_retention_days` 等配置。历史 `history.jsonl` 的旧记录缺少新字段时按缺省处理；步骤 / LoRA sidecar 以当前工作流文件名匹配，重命名工作流请使用 WebUI 的管理功能以同步搬移附属文件。
 
 **从 v1.x 升级**：把旧插件目录 `workflow/` 里的 `.json` 挪到 `plugin_data/.../workflow/`，重载两次即可。
 
@@ -561,7 +561,7 @@ data/plugin_data/astrbot_plugin_comfyui/
 
 ## 十、更新日志
 
-当前发布版本为 **v4.0.3**，对应 `metadata.yaml`；更新日志见 [CHANGELOG.md](CHANGELOG.md)。Releases 中的 tag（`vX.Y.Z`）与 `metadata.yaml` 的 `version` 一一对应，插件市场详情页的「更新日志」页签读取它。
+当前发布版本为 **v4.1.1**，对应 `metadata.yaml`；更新日志见 [CHANGELOG.md](CHANGELOG.md)。Releases 中的 tag（`vX.Y.Z`）与 `metadata.yaml` 的 `version` 一一对应，插件市场详情页的「更新日志」页签读取它。
 
 - 仓库版本与日志：[Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases)
 - 完整日志（v2.0 起）：[CHANGELOG.md](CHANGELOG.md)

@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>ComfyUI 画图</title>
-  <link rel="stylesheet" href="./style.css?v=4.1.0" />
+  <link rel="stylesheet" href="./style.css?v=4.1.1" />
   <style>
     .size-editor { display: flex; flex-wrap: wrap; gap: 10px 16px; align-items: end; }
     .size-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted, #6b7280); }
@@ -101,6 +101,13 @@
               <button id="presetApplyBtn" class="btn btn-small btn-ghost" type="button" disabled>应用预设</button>
               <button id="presetSaveBtn" class="btn btn-small btn-ghost" type="button" hidden>+ 新建 / 编辑预设</button>
               <button id="presetDelBtn" class="btn btn-small btn-danger" type="button" hidden disabled>删除预设</button>
+              <button id="presetExportBtn" class="btn btn-small btn-ghost" type="button" title="导出全部风格预设为 JSON">📤 导出预设</button>
+              <label id="presetImportWrap" class="btn btn-small btn-ghost upload-btn" title="从 JSON 文件导入风格预设（仅管理员）" hidden>
+                <input id="presetImportFile" type="file" accept=".json,application/json" hidden />
+                📥 导入预设
+              </label>
+              <button id="presetResetBtn" class="btn btn-small btn-ghost" type="button" title="恢复 4 套内置默认预设（仅管理员）" hidden>↺ 恢复默认</button>
+              <span id="presetRoleHint" class="hint" hidden>当前为只读模式（仅 WebUI 管理员可新增/编辑/删除预设）</span>
               <label class="btn btn-small btn-ghost upload-btn" title="读取 PNG 内的 comfyui / ComfyUI 原生 prompt 元数据并自动回填">
                 <input id="importPngFile" type="file" accept="image/png" hidden />
                 📥 导入 PNG 参数
@@ -526,7 +533,20 @@
           <label class="size-field wf-json-field">正向后置提示词（可选，应用时拼在画面描述后）
             <textarea id="presetSuffixInput" rows="2" maxlength="1000" placeholder="例如：sharp focus, cinematic lighting"></textarea>
           </label>
+          <label class="size-field wf-json-field">额外负面提示词（可选，防止编辑时丢失）
+            <textarea id="presetNegInput" rows="2" maxlength="1000" placeholder="例如：lowres, blurry, extra fingers"></textarea>
+          </label>
           <div class="wf-upload-grid" style="margin-top:10px;">
+            <label class="size-field">适用模式
+              <select id="presetModeSelect">
+                <option value="all">通用（文生图 & 图生图）</option>
+                <option value="txt2img">仅文生图</option>
+                <option value="img2img">仅图生图</option>
+              </select>
+            </label>
+            <label class="size-field">推荐重绘力度 %（可选）
+              <input id="presetDenoiseInput" type="number" min="0" max="100" step="1" placeholder="留空不改" />
+            </label>
             <label class="size-field">推荐宽（可选）
               <input id="presetWInput" type="number" min="64" max="4096" step="8" placeholder="留空不改尺寸" />
             </label>
@@ -625,6 +645,6 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/api/plugin/page/bridge-sdk.js"></script>
-  <script src="./app.js?v=4.1.0"></script>
+  <script src="./app.js?v=4.1.1"></script>
 </body>
 </html>

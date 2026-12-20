@@ -1,9 +1,24 @@
-# 更新日志（v2.0 → v4.1.0）
+# 更新日志（v2.0 → v4.1.1）
 
-> 本文件保留了旧版 README 中「更新日志」章节的原文（v2.0 → v3.1.7），并自 v3.2.0 起同步记录新版本说明；v4.1.0 为当前发布版本。
+> 本文件保留了旧版 README 中「更新日志」章节的原文（v2.0 → v3.1.7），并自 v3.2.0 起同步记录新版本说明；v4.1.1 为当前发布版本。
 > 每个版本同时在 [GitHub Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases) 发布，那里每个 tag 对应一个版本的更新说明。
 
 ---
+
+## v4.1.1
+
+### Bug 修复
+
+- **修复编辑预设时丢失 `negative_extra`**：`StylePresetStore.save()` 改为按传入字段局部合并，缺省字段保留原有值；WebUI 预设弹窗补齐「额外负面提示词」输入框并完整回显/提交，不再清空已保存数据。
+- **统一预设应用逻辑**：`comfyui_presets.py` 新增 `apply_preset_to_generation()` 共享助手。QQ `/画图 #预设名` 现在会一并应用预设的 `params`（steps / cfg / sampler_name / scheduler）、`loras` 及尺寸；WebUI `applySelectedPreset()` 同步应用推荐重绘力度并在存在绑定工作流/负面词/LoRA 时给出明确提示。
+- **修复空/损坏 `presets.json` 不回填默认预设**：`ensure_default_presets()` 在文件为空 `{}` 或 JSON 损坏时自动重新写入 4 套默认预设（损坏文件先重命名为 `.corrupted.<ts>.bak` 备份）。
+- **修复非管理员只读提示与初始化调用位置**：WebUI 预设栏对非管理员增加明确只读提示；将误放在 `runComfyProcessAction` 里的 `loadPresets()` 移回 `loadAll()`。
+
+### 新功能
+
+- **预设适用模式与重绘力度**：风格预设新增 `mode`（`all` / `txt2img` / `img2img`）与可选 `denoise` 字段，`GET page/presets` 支持按 `mode` 筛选。
+- **预设导入 / 导出 / 恢复默认**：新增 `GET page/preset-export`、`POST page/preset-import`、`POST page/preset-reset` 接口与 WebUI 对应按钮，支持 JSON 一键导入导出与恢复 4 套内置默认预设。
+- **离线单元测试**：新增 `tests/test_v411_presets.py`，覆盖预设合并保存、防字段丢失、空/损坏 JSON 自动恢复、模式筛选、批量导入导出与 `#预设名` 解析。
 
 ## v4.1.0
 

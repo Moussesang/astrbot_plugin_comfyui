@@ -65,10 +65,10 @@ except ImportError:
 
 try:
     from .comfyui_png_meta import embed_png_metadata, parse_png_metadata
-    from .comfyui_presets import StylePresetStore, extract_preset_tag, apply_preset_to_prompt
+    from .comfyui_presets import StylePresetStore, extract_preset_tag, apply_preset_to_prompt, apply_preset_to_generation
 except ImportError:
     from comfyui_png_meta import embed_png_metadata, parse_png_metadata
-    from comfyui_presets import StylePresetStore, extract_preset_tag, apply_preset_to_prompt
+    from comfyui_presets import StylePresetStore, extract_preset_tag, apply_preset_to_prompt, apply_preset_to_generation
 
 
 class _ComfyImageMarker:
@@ -82,7 +82,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "4.1.0",
+    "4.1.1",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -2017,6 +2017,9 @@ class ComfyUIPlugin(Star):
             ("page/presets", self.page_presets, ["GET"], "ComfyUI 风格预设列表"),
             ("page/preset-save", self.page_preset_save, ["POST"], "ComfyUI 保存风格预设"),
             ("page/preset-delete", self.page_preset_delete, ["POST"], "ComfyUI 删除风格预设"),
+            ("page/preset-reset", self.page_preset_reset, ["POST"], "ComfyUI 恢复默认风格预设"),
+            ("page/preset-import", self.page_preset_import, ["POST"], "ComfyUI 导入风格预设"),
+            ("page/preset-export", self.page_preset_export, ["GET"], "ComfyUI 导出风格预设"),
         )
         plugin_name = getattr(self, "plugin_name", None) or "astrbot_plugin_comfyui"
         for endpoint, handler, methods, description in routes:
@@ -2420,7 +2423,13 @@ class ComfyUIPlugin(Star):
             "width": width if width is not None else getattr(api, "width", None),
             "height": height if height is not None else getattr(api, "height", None),
             "params": dict(params) if isinstance(params, dict) else {},
-            "loras": [str(x) for x in (lora_selections or []) if str(x).strip()] if isinstance(lora_selections, (list, tuple, set)) else [],
+            "loras": [
+                str(x.get("display_name") or x.get("name") or "").strip()
+                if isinstance(x, dict) else str(x).strip()
+                for x in (lora_selections or [])
+                if (isinstance(x, dict) and str(x.get("display_name") or x.get("name") or "").strip())
+                or (not isinstance(x, dict) and str(x).strip())
+            ] if isinstance(lora_selections, (list, tuple, set)) else [],
             "models": [
                 {"node_id": str(x.get("node_id", "")), "type": str(x.get("type", "")), "name": str(x.get("name", ""))}
                 for x in (models or []) if isinstance(x, dict) and str(x.get("name", "")).strip()
@@ -2890,7 +2899,11 @@ class ComfyUIPlugin(Star):
         except Exception:
             files = []
         for path in files:
-            record = history.get(path.name) or {"file": path.name, "ts": int(path.stat().st_mtime)}
+            try:
+                fallback_ts = int(path.stat().st_mtime)
+            except OSError:
+                continue
+            record = history.get(path.name) or {"file": path.name, "ts": fallback_ts}
             record = dict(record)
             record["file"] = path.name
             if not record.get("ts"):
@@ -3841,9 +3854,10 @@ class ComfyUIPlugin(Star):
         self._page_mark_cooldown(auth.identity)
         await self._page_audit(auth, "generate", True, f"task={task_id} batch={batch_count}")
         try:
+            negative_extra = str(body.get("negative_extra") or "").strip()[:1000] or None
             self._spawn_task(self._run_page_generation(
                 task_id, auth.identity, prompt, selections, width, height, gen_params,
-                batch_count=batch_count,
+                batch_count=batch_count, negative_extra=negative_extra,
             ))
         except Exception:
             self.page_jobs.finish(task_id, "failed", message="启动生成任务失败")
@@ -3851,7 +3865,7 @@ class ComfyUIPlugin(Star):
         snapshot = self._page_public_snapshot(self.page_jobs.snapshot(task_id))
         return self._page_ok(snapshot)
 
-    async def _run_page_generation(self, task_id, identity, prompt, selections, width, height, params, batch_count: int = 1):
+    async def _run_page_generation(self, task_id, identity, prompt, selections, width, height, params, batch_count: int = 1, negative_extra: str = None):
         api = getattr(self, "api", None)
         if self.page_jobs.is_canceled(task_id):
             self.page_jobs.finish(task_id, "canceled", message="已停止本次任务")
@@ -3906,6 +3920,7 @@ class ComfyUIPlugin(Star):
                     apply_lora_selections=bool(selections), return_metadata=True,
                     cancel_event=event, generation_params=iter_params,
                     progress_callback=_on_progress,
+                    negative_extra=negative_extra,
                 )
                 img_data, err, meta = (result + (None,))[:3] if isinstance(result, (tuple, list)) else (None, "生成返回格式无效", None)
                 meta = meta if isinstance(meta, dict) else {}
@@ -4146,10 +4161,6 @@ class ComfyUIPlugin(Star):
                     "严格原生图生图：只把本次上传图像写入节点 " + "、".join(strict_ids) +
                     "，工作流自带提示词/重绘力度/seed 等参数全部保留" + detail
                 )
-            if isinstance(pf, dict) and model_override:
-                errors = pf.get("errors")
-                if isinstance(errors, list) and errors:
-                    pass
         except Exception as exc:
             return self._page_error(f"预检失败: {str(exc)[:200]}")
         pf_err = self._page_preflight_errors(pf)
@@ -4899,8 +4910,43 @@ class ComfyUIPlugin(Star):
         auth, allowed, message = await self._page_require()
         if not allowed:
             return self._page_error(message)
-        items = await asyncio.to_thread(self.preset_store.list)
+        params = await self._page_params()
+        mode = str(params.get("mode") or "").strip().lower() or None
+        items = await asyncio.to_thread(lambda: self.preset_store.list(mode=mode))
         return self._page_ok({"items": items, "is_admin": bool(auth.is_admin)})
+
+    async def page_preset_reset(self):
+        auth, allowed, message = await self._page_require(admin_only=True, action="preset_reset")
+        if not allowed:
+            return self._page_error(message)
+        count = await asyncio.to_thread(lambda: self.preset_store.ensure_default_presets(force=True))
+        await self._page_audit(auth, "preset_reset", True, f"seeded={count}")
+        return self._page_ok({"count": count, "message": f"已恢复 {count} 套默认风格预设"})
+
+    async def page_preset_export(self):
+        auth, allowed, message = await self._page_require()
+        if not allowed:
+            return self._page_error(message)
+        items = await asyncio.to_thread(self.preset_store.list)
+        return self._page_ok({"version": "4.1.1", "items": items})
+
+    async def page_preset_import(self):
+        auth, allowed, message = await self._page_require(admin_only=True, action="preset_import")
+        if not allowed:
+            return self._page_error(message)
+        body = await self._page_body()
+        items = body.get("items")
+        if items is None and isinstance(body.get("presets"), list):
+            items = body.get("presets")
+        if not isinstance(items, list):
+            return self._page_error("导入格式无效：缺少 items 预设数组")
+        overwrite = bool(body.get("overwrite", True))
+        imported, skipped, errors = await asyncio.to_thread(
+            lambda: self.preset_store.import_many(items, overwrite=overwrite)
+        )
+        msg = f"导入完成：成功 {imported} 个" + (f"，跳过 {skipped} 个" if skipped else "") + (f"，失败 {len(errors)} 个" if errors else "")
+        await self._page_audit(auth, "preset_import", True, msg)
+        return self._page_ok({"imported": imported, "skipped": skipped, "errors": errors, "message": msg})
 
     async def page_preset_save(self):
         auth, allowed, message = await self._page_require(admin_only=True, action="preset_save")
@@ -4977,7 +5023,7 @@ class ComfyUIPlugin(Star):
 
         try:
             full_message = event.message_str.strip()
-            parts = full_message.split(' ', 1)
+            parts = full_message.split(None, 1)
             prompt = parts[1].strip() if len(parts) > 1 else ""
 
             # 解析提示词末尾的可选分辨率，如 "832x1216"（WxH，支持 x/×/*）
@@ -4993,10 +5039,12 @@ class ComfyUIPlugin(Star):
             if preset_name:
                 preset = self.preset_store.get(preset_name)
                 if preset:
-                    prompt = apply_preset_to_prompt(stripped_prompt, preset)
-                    if img_width is None and img_height is None and preset.get("width") and preset.get("height"):
-                        img_width = int(preset["width"])
-                        img_height = int(preset["height"])
+                    applied = apply_preset_to_generation(stripped_prompt, preset, width=img_width, height=img_height)
+                    prompt = applied["prompt"]
+                    img_width = applied["width"]
+                    img_height = applied["height"]
+                    if applied.get("params") or applied.get("loras") or applied.get("negative_extra"):
+                        event.set_extra("comfy_preset_applied", applied)
                     logger.info(f"[ComfyUI] 指令应用风格预设 #{preset['name']}")
 
             if not prompt:
@@ -5052,7 +5100,7 @@ class ComfyUIPlugin(Star):
         is_admin = user_id in self.admin_user_ids
         
         tips = [
-            "🎨 ComfyUI Pro 插件帮助",
+            "🎨 ComfyUI_Remix 插件帮助",
             "━━━━━━━━━━━━━━━━━━",
             "",
             "【基础指令】",
@@ -5640,6 +5688,7 @@ class ComfyUIPlugin(Star):
             return
 
         prepared = str(local_path)
+        tmp_path = None
         try:
             if HAS_PIL and not strict_native:
                 with PILImage.open(local_path) as im:
@@ -5649,7 +5698,7 @@ class ComfyUIPlugin(Star):
                     if max_side > 1536:
                         scale = 1536 / max_side
                         im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), PILImage.LANCZOS)
-                    tmp_path = self.data_dir / "redraw_input.png"
+                    tmp_path = self.data_dir / f"redraw_input_{uuid.uuid4().hex[:12]}.png"
                     im.save(tmp_path, "PNG")
                     prepared = str(tmp_path)
         except Exception as e:
@@ -5674,6 +5723,12 @@ class ComfyUIPlugin(Star):
         except Exception as exc:
             self._qq_job_finish(qq_queue_task_id, ok=False, error=f"图生图失败: {str(exc)[:200]}")
             raise
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self._qq_job_finish(
             qq_queue_task_id,
             ok=bool(img_data),
@@ -5845,6 +5900,7 @@ class ComfyUIPlugin(Star):
             return
 
         prepared = str(local_path)
+        tmp_path = None
         try:
             if HAS_PIL:
                 with PILImage.open(local_path) as im:
@@ -5857,7 +5913,7 @@ class ComfyUIPlugin(Star):
                             (max(1, int(w * scale)), max(1, int(h * scale))),
                             PILImage.LANCZOS,
                         )
-                    tmp_path = self.data_dir / "tag_reverse_input.png"
+                    tmp_path = self.data_dir / f"tag_reverse_input_{uuid.uuid4().hex[:12]}.png"
                     im.save(tmp_path, "PNG")
                     prepared = str(tmp_path)
         except Exception as e:
@@ -5872,6 +5928,12 @@ class ComfyUIPlugin(Star):
         except Exception as exc:
             self._qq_job_finish(qq_queue_task_id, ok=False, error=f"反推失败: {str(exc)[:200]}")
             raise
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
         self._qq_job_finish(
             qq_queue_task_id, ok=bool(payload), error=str(error or "反推失败"), message="反推完成"
         )
@@ -7243,7 +7305,7 @@ class ComfyUIPlugin(Star):
 
         if not isinstance(prompt, str) or not prompt.strip():
             raw = getattr(event, "message_str", "") or ""
-            prompt = re.sub(r'```math\s*At:\d+```\s*', '', raw).strip()
+            prompt = re.sub(r'\[At:\d+\]\s*', '', raw).strip()
             if not prompt:
                 message = "❌ 请输入提示词"
                 self._remember_draw_failure(event, message, source=draw_source)
@@ -7325,9 +7387,30 @@ class ComfyUIPlugin(Star):
                 workflow=str(getattr(self.api, "wf_filename", "") or ""),
             )
             try:
+                preset_applied = event.get_extra("comfy_preset_applied") if event is not None else None
+                if preset_applied is not None and event is not None:
+                    try:
+                        event.set_extra("comfy_preset_applied", None)
+                    except Exception:
+                        pass
+                gen_params = None
+                effective_loras = lora_selections
+                apply_lora_flag = False
+                negative_extra = None
+                if isinstance(preset_applied, dict):
+                    if preset_applied.get("params"):
+                        gen_params = preset_applied.get("params")
+                    if not effective_loras and preset_applied.get("loras"):
+                        effective_loras = preset_applied.get("loras")
+                        apply_lora_flag = True
+                    if preset_applied.get("negative_extra"):
+                        negative_extra = str(preset_applied.get("negative_extra")).strip()
                 img_data, error_msg, generation_metadata = await self.api.generate(
-                    prompt, lora_selections=lora_selections,
+                    prompt, lora_selections=effective_loras,
                     img_width=img_width, img_height=img_height, return_metadata=True,
+                    apply_lora_selections=apply_lora_flag,
+                    generation_params=gen_params,
+                    negative_extra=negative_extra,
                     cancel_event=self._qq_job_cancel_event(qq_queue_task_id),
                 )
             except Exception as exc:
@@ -7365,7 +7448,7 @@ class ComfyUIPlugin(Star):
             record_height = meta_size.get("height") or img_height
             self._spawn_task(
                 self._record_generation(
-                    img_filename, prompt, draw_source, lora_selections, event,
+                    img_filename, prompt, draw_source, generation_metadata.get("loras") or effective_loras, event,
                     models=generation_metadata.get("models", []),
                     workflow=generation_metadata.get("workflow") or getattr(self.api, "wf_filename", None),
                     width=record_width,

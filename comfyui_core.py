@@ -89,7 +89,11 @@ class PageAuthContext:
 
         admin_users = cls._identity_set(section.get("webui_admin_users", []))
         allow_users = cls._identity_set(section.get("webui_allow_users", []))
-        lockdown = bool(section.get("lockdown", False))
+        raw_lockdown = section.get("lockdown", False)
+        if isinstance(raw_lockdown, str):
+            lockdown = raw_lockdown.strip().lower() not in ("", "0", "false", "no", "off")
+        else:
+            lockdown = bool(raw_lockdown)
 
         # WebUI uses the existing plugin admin_bypass settings. Missing values
         # follow the plugin's historical defaults from the config schema.
