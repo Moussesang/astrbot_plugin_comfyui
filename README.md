@@ -4,7 +4,7 @@
 
 **把本地 ComfyUI 接进 AstrBot：自然语言出图 · 多工作流热切换 · 图片反推 tag · 让 LLM 当你的分镜导演**
 
-`v4.1.1` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
+`v4.1.2` · 需要 AstrBot `>= 4.11` · 只认 ComfyUI **API 格式**工作流
 
 </div>
 
@@ -35,7 +35,7 @@
 
 ## 一、设计取舍
 
-**v4.1.1 在 v4.0.3/v4.1.0 基础上补齐风格预设全链路闭环（防字段丢失、统一参数/LoRA/额外负面词应用、适用模式筛选与导入/导出/恢复默认）；参数覆写仍只作用于能确认的图节点。**
+**v4.1.2 在 v4.1.1 基础上把模型未输出 `<pic>` 时的强制兜底补画移到回复发出后执行：文字与语音回复不再被二次 LLM 补提示词的耗时阻塞，补画失败也不影响已发送的回复。**
 
 文生图 / 图生图面板可调整基础采样器的 seed、steps、CFG、sampler、scheduler，以及基础潜空间的宽高，并从当前工作流列出 LoRA 与模型候选。多阶段工作流中的高清修复等后续采样阶段保持原有参数，不会被改成同一组值；原生图生图的 `KSamplerAdvanced` 通过 `add_noise` / `start_at_step` 表达重绘，而不是写入并不存在的 `denoise` 输入。识别不到可安全覆写的节点时，面板会隐藏该能力或由后端拒绝，避免写坏工作流。除标准 `KSampler` / `KSamplerAdvanced` 外，类名包含 `KSampler` 且带 `latent_image` 输入的自定义包装节点（如 `XB_KSampler`）会按连接结构识别为采样器，参与提示词、参数、尺寸与图生图处理；无法确认结构的其他自定义节点仍保持原样。
 
@@ -216,6 +216,7 @@ AstrBot 的配置项有缓存，新文件不会立刻出现在下拉框里。按
 - 提示词里含中文时，会先调用当前会话模型翻译成英文 tags，失败则回退原文；
 - 被误写进正向提示词的 `low quality` / `watermark` / `bad anatomy` 之类负面词会被自动剔除（v2.6 起还会按**当前工作流的负面节点**再剔一遍，工作流里写死的负面词不会混进正向）；
 - 同一条回复里如果工具已经出过图，`<pic>` 不会二次触发；
+- 模型未输出 `<pic>` 时（用户明确要求画图，或开启 `force_draw_when_no_prompt`），兜底补画会在**回复发出后**后台补提示词并校验权限 / 敏感词 / 冷却再发图，不阻塞正文与语音回复；
 - 模型把思考过程写进正文（“我需要先给出 pic prompt…”）时，这些**导演笔记**会被兜底剥离；
 - 标签被剥掉后残留的英文格式词（`then` / `then body text.`）也会被清掉，前提是它后面紧跟中文正文。
 
@@ -553,7 +554,7 @@ data/plugin_data/astrbot_plugin_comfyui/
 └── logs/                           # ComfyUI 启动日志与进程状态；启动时清理过旧日志
 ```
 
-后台配置由 AstrBot 管理，升级插件代码不会丢。**升级到 v4.1.1 前先备份插件目录与 `plugin_data/astrbot_plugin_comfyui`**，替换代码后在 WebUI 重载插件。本次 v4.1.1 没有新增必填配置项；从更早版本升级时，请按需检查 `control.webui_admin_users`（Dashboard 用户名）、`remote_api`、`workflow_settings.max_backups`、`workflow_settings.native_img2img_strict`、`comfyui_process.log_retention_days` 等配置。历史 `history.jsonl` 的旧记录缺少新字段时按缺省处理；步骤 / LoRA sidecar 以当前工作流文件名匹配，重命名工作流请使用 WebUI 的管理功能以同步搬移附属文件。
+后台配置由 AstrBot 管理，升级插件代码不会丢。**升级到 v4.1.2 前先备份插件目录与 `plugin_data/astrbot_plugin_comfyui`**，替换代码后在 WebUI 重载插件。本次 v4.1.2 没有新增必填配置项；从更早版本升级时，请按需检查 `control.webui_admin_users`（Dashboard 用户名）、`remote_api`、`workflow_settings.max_backups`、`workflow_settings.native_img2img_strict`、`comfyui_process.log_retention_days` 等配置。历史 `history.jsonl` 的旧记录缺少新字段时按缺省处理；步骤 / LoRA sidecar 以当前工作流文件名匹配，重命名工作流请使用 WebUI 的管理功能以同步搬移附属文件。
 
 **从 v1.x 升级**：把旧插件目录 `workflow/` 里的 `.json` 挪到 `plugin_data/.../workflow/`，重载两次即可。
 
@@ -561,7 +562,7 @@ data/plugin_data/astrbot_plugin_comfyui/
 
 ## 十、更新日志
 
-当前发布版本为 **v4.1.1**，对应 `metadata.yaml`；更新日志见 [CHANGELOG.md](CHANGELOG.md)。Releases 中的 tag（`vX.Y.Z`）与 `metadata.yaml` 的 `version` 一一对应，插件市场详情页的「更新日志」页签读取它。
+当前发布版本为 **v4.1.2**，对应 `metadata.yaml`；更新日志见 [CHANGELOG.md](CHANGELOG.md)。Releases 中的 tag（`vX.Y.Z`）与 `metadata.yaml` 的 `version` 一一对应，插件市场详情页的「更新日志」页签读取它。
 
 - 仓库版本与日志：[Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases)
 - 完整日志（v2.0 起）：[CHANGELOG.md](CHANGELOG.md)

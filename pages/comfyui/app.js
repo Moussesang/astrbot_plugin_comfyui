@@ -4622,10 +4622,10 @@
   function exportPresetsJson() {
     apiGet("page/preset-export").then(function (data) {
       var items = (data && Array.isArray(data.items)) ? data.items : state.presets;
-      var payload = JSON.stringify({ version: "4.1.1", items: items }, null, 2);
+      var payload = JSON.stringify({ version: "4.1.2", items: items }, null, 2);
       var blob = new Blob([payload], { type: "application/json;charset=utf-8" });
       var url = URL.createObjectURL(blob);
-      var a = document.createElement("a"); a.href = url; a.download = "comfyui_presets_v4.1.1.json";
+      var a = document.createElement("a"); a.href = url; a.download = "comfyui_presets_v4.1.2.json";
       document.body.appendChild(a); a.click(); document.body.removeChild(a);
       window.setTimeout(function () { URL.revokeObjectURL(url); }, 60000);
       toast("已导出 " + items.length + " 个风格预设");

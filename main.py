@@ -82,7 +82,7 @@ class _ComfyImageMarker:
     "astrbot_plugin_comfyui",
     "lumingya, Moussesang",
     "ComfyUI_Remix - AstrBot 的 ComfyUI 智能出图插件",
-    "4.1.1",
+    "4.1.2",
     "https://github.com/Moussesang/astrbot_plugin_comfyui"
 )
 class ComfyUIPlugin(Star):
@@ -4928,7 +4928,7 @@ class ComfyUIPlugin(Star):
         if not allowed:
             return self._page_error(message)
         items = await asyncio.to_thread(self.preset_store.list)
-        return self._page_ok({"version": "4.1.1", "items": items})
+        return self._page_ok({"version": "4.1.2", "items": items})
 
     async def page_preset_import(self):
         auth, allowed, message = await self._page_require(admin_only=True, action="preset_import")

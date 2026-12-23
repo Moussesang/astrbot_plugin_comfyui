@@ -1,9 +1,16 @@
-# 更新日志（v2.0 → v4.1.1）
+# 更新日志（v2.0 → v4.1.2）
 
-> 本文件保留了旧版 README 中「更新日志」章节的原文（v2.0 → v3.1.7），并自 v3.2.0 起同步记录新版本说明；v4.1.1 为当前发布版本。
+> 本文件保留了旧版 README 中「更新日志」章节的原文（v2.0 → v3.1.7），并自 v3.2.0 起同步记录新版本说明；v4.1.2 为当前发布版本。
 > 每个版本同时在 [GitHub Releases](https://github.com/Moussesang/astrbot_plugin_comfyui/releases) 发布，那里每个 tag 对应一个版本的更新说明。
 
 ---
+
+## v4.1.2
+
+### 改进
+
+- **强制兜底补画改为回复发出后执行**：`on_llm_response` 不再同步等待二次 LLM 补提示词。模型未输出可用 `<pic>` 时，任务挂到 `comfy_deferred_force_draw`，正文立即返回并发送；新增 `@filter.after_message_sent(priority=90)` 钩子在回复发送完成后后台执行补提示词、人设锚点注入、权限 / 敏感词 / 冷却校验，并复用 `_send_image_async` 异步发图。覆盖「用户要求画图但模型未输出 `<pic>` 且 think 无 tags」与 `llm_settings.force_draw_when_no_prompt=true` 两条兜底路径；正常 `<pic>` 路径与 think 内已有 tags 的快速路径保持不变。
+- **资源版本刷新**：插件注册版本、`metadata.yaml`、WebUI 静态资源与预设导出文件名更新到 `4.1.2`。
 
 ## v4.1.1
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Style Presets & shortcut templates for astrbot_plugin_comfyui (v4.1.1)."""
+"""Style Presets & shortcut templates for astrbot_plugin_comfyui (v4.1.2)."""
 
 from __future__ import annotations
 
