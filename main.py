@@ -6632,13 +6632,14 @@ class ComfyUIPlugin(Star):
             cleaned_text = planning_free
             self._write_back_visible_text(resp, cleaned_text)
         cleaned_entries = self._extract_usable_prompt_entries(full_text)
-        supplemented_entries = await self._generate_force_draw_prompt_entries(
-            event,
-            cleaned_text,
-            cleaned_entries,
-        )
-        if supplemented_entries:
-            cleaned_entries = cleaned_entries + supplemented_entries
+        if cleaned_entries:
+            supplemented_entries = await self._generate_force_draw_prompt_entries(
+                event,
+                cleaned_text,
+                cleaned_entries,
+            )
+            if supplemented_entries:
+                cleaned_entries = cleaned_entries + supplemented_entries
         if not cleaned_entries:
             # 诊断日志：本轮没有可用提示词，绘图链路就此静默结束。
             # 这里必须留下痕迹，否则「调用多次但没有图」在日志里完全不可见。
@@ -6684,17 +6685,16 @@ class ComfyUIPlugin(Star):
                     cleaned_entries = [{"prompt": think_tags[-1], "lora_selections": []}]
                 else:
                     logger.info(
-                        "[ComfyUI] 🎯 用户消息含画图请求但模型未输出 <pic> 且 think 无 tags，启用兜底补画 | 用户消息: %s",
+                        "[ComfyUI] 🎯 用户消息含画图请求但模型未输出 <pic> 且 think 无 tags，启用后台兜底补画 | 用户消息: %s",
                         (event.message_str or "")[:50],
                     )
-                    intent_entries = await self._generate_force_draw_prompt_entries(
-                        event,
-                        cleaned_text,
-                        None,
-                        force=True,
-                    )
-                    if intent_entries:
-                        cleaned_entries = intent_entries
+                    self._queue_deferred_force_draw(event, cleaned_text, force=True)
+            elif self.force_draw_when_no_prompt:
+                logger.info(
+                    "[ComfyUI] 🎯 未输出 <pic>，启用后台强制兜底补画 | 正文: %s",
+                    re.sub(r"\s+", " ", cleaned_text).strip()[:40],
+                )
+                self._queue_deferred_force_draw(event, cleaned_text, force=False)
 
         if not cleaned_entries:
             # 免底也没拿到提示词 → 维持原行为：只发文本回复，不出图。
@@ -6776,6 +6776,116 @@ class ComfyUIPlugin(Star):
                 self._write_back_visible_text(resp, cleaned_text)
                 if self.discard_prompt_from_history:
                     logger.info("[ComfyUI] 🗑️ 已从历史记录中移除绘图提示词（多图模式）")
+
+    def _queue_deferred_force_draw(
+        self,
+        event: AstrMessageEvent,
+        latest_reply_text: str,
+        force: bool = False,
+    ) -> None:
+        event.set_extra(
+            "comfy_deferred_force_draw",
+            {
+                "latest_reply_text": latest_reply_text,
+                "force": bool(force),
+            },
+        )
+
+    @filter.after_message_sent(priority=90)
+    async def _start_deferred_force_draw(self, event: AstrMessageEvent):
+        payload = event.get_extra("comfy_deferred_force_draw")
+        if not payload:
+            return
+        event.set_extra("comfy_deferred_force_draw", None)
+        self._spawn_task(self._run_deferred_force_draw(event, payload))
+
+    async def _run_deferred_force_draw(self, event: AstrMessageEvent, payload: dict):
+        try:
+            allowed, reason = self._check_access(event)
+            if not allowed:
+                logger.info("[ComfyUI] 强制补画权限校验未通过: %s", reason)
+                self._remember_draw_failure(
+                    event,
+                    reason,
+                    source="强制兜底补画",
+                )
+                try:
+                    await event.send(event.plain_result(reason))
+                except Exception as e:
+                    logger.error(f"[ComfyUI] 发送权限拒绝提示失败: {e}")
+                return
+
+            if not getattr(self, "api", None):
+                logger.info("[ComfyUI] 强制补画跳过：ComfyUI 服务未连接")
+                return
+
+            latest_reply_text = payload.get("latest_reply_text", "")
+            force = bool(payload.get("force", False))
+            entries = await self._generate_force_draw_prompt_entries(
+                event,
+                latest_reply_text,
+                None,
+                force=force,
+            )
+            if not entries:
+                return
+
+            try:
+                entries = self._enforce_self_draw_anchor(event, entries)
+            except Exception as anchor_err:
+                logger.warning(f"[ComfyUI] 人设锚点注入失败，使用原始 prompt: {anchor_err}")
+
+            for entry in entries:
+                prompt = entry.get("prompt") or ""
+                if not prompt:
+                    continue
+                passed, sensitive = self._check_sensitive(prompt, event)
+                if not passed:
+                    tip = "、".join(sensitive[:5])
+                    logger.warning(f"[ComfyUI] 强制补画触发敏感词: {tip}")
+                    message = f"🚫 检测到敏感词：{tip}，无法生成图片"
+                    self._remember_draw_failure(
+                        event,
+                        message,
+                        prompt=prompt,
+                        source="强制兜底补画",
+                    )
+                    try:
+                        await event.send(event.plain_result(message))
+                    except Exception as e:
+                        logger.error(f"[ComfyUI] 发送敏感词提示失败: {e}")
+                    return
+
+            ok, remain = self._check_cooldown(event)
+            if not ok:
+                logger.info(f"[ComfyUI] 用户 {event.get_sender_id()} 冷却中，强制补画跳过")
+                message = f"⏱️ 冷却中，请在 {remain} 秒后重试"
+                self._remember_draw_failure(
+                    event,
+                    message,
+                    prompt=[entry.get("prompt", "") for entry in entries],
+                    source="强制兜底补画",
+                )
+                try:
+                    await event.send(event.plain_result(message))
+                except Exception as e:
+                    logger.error(f"[ComfyUI] 发送冷却提示失败: {e}")
+                return
+
+            for entry in entries:
+                prompt = entry.get("prompt") or ""
+                if not prompt:
+                    continue
+                await self._send_image_async(
+                    event,
+                    prompt,
+                    entry.get("lora_selections", []),
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            logger.error(f"[ComfyUI] 强制补画后台任务异常: {e}")
+            logger.error(traceback.format_exc())
 
     # ====== 自动绘图逻辑保持不变 ======
     @filter.on_decorating_result(priority=99)
